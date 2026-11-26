@@ -211,7 +211,7 @@ Production configuration and credentials are managed through deployment environm
 
 ## Project Documentation
 
-Refer to the `docs/` directory for technical documentation, requirements, architecture, API references, database information, and implementation details.
+Module-level documentation is maintained within each application directory (`apps/web`, `apps/api`, and `apps/game`).
 
 ---
 
