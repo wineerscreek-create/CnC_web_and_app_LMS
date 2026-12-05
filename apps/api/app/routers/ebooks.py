@@ -409,3 +409,61 @@ async def add_bookmark(ebook_id: str, payload: dict[str, Any], ctx: ScopeContext
 async def remove_bookmark(ebook_id: str, page_number: int, ctx: ScopeContext = Depends(require_auth)) -> dict[str, Any]:
     await EbookRepository.remove_bookmark(ebook_id, ctx.user_id, page_number)
     return {"success": True, "message": "Bookmark removed"}
+
+
+# --------------------------------------------------------------------------- Reading & Listening Comprehension -> EEDI
+@router.post("/comprehension/assessments")
+async def create_comprehension_assessment_endpoint(
+    payload: dict[str, Any],
+    ctx: ScopeContext = Depends(require_auth),
+) -> dict[str, Any]:
+    from app.services.comprehension_service import create_comprehension_assessment
+
+    data = await create_comprehension_assessment(ctx, payload)
+    return {"success": True, "data": data}
+
+
+@router.get("/comprehension/assessments")
+async def list_comprehension_assessments_endpoint(
+    assessmentType: str | None = None,
+    ctx: ScopeContext = Depends(require_auth),
+) -> dict[str, Any]:
+    from app.services.comprehension_service import list_comprehension_assessments
+
+    data = await list_comprehension_assessments(ctx, assessment_type=assessmentType)
+    return {"success": True, "data": data}
+
+
+@router.post("/comprehension/assessments/{assessment_id}/consume")
+async def mark_comprehension_consumed_endpoint(
+    assessment_id: str,
+    ctx: ScopeContext = Depends(require_auth),
+) -> dict[str, Any]:
+    from app.services.comprehension_service import mark_content_consumed
+
+    data = await mark_content_consumed(ctx, assessment_id)
+    return {"success": True, "data": data}
+
+
+@router.post("/comprehension/assessments/{assessment_id}/submit")
+async def submit_comprehension_attempt_endpoint(
+    assessment_id: str,
+    payload: dict[str, Any],
+    ctx: ScopeContext = Depends(require_auth),
+) -> dict[str, Any]:
+    from app.services.comprehension_service import submit_comprehension_attempt
+
+    answers = payload.get("answers") or {}
+    data = await submit_comprehension_attempt(ctx, assessment_id, answers)
+    return {"success": True, "data": data}
+
+
+@router.get("/comprehension/trainer-overview")
+async def list_trainer_comprehension_overview_endpoint(
+    batchId: str | None = None,
+    ctx: ScopeContext = Depends(require_auth),
+) -> dict[str, Any]:
+    from app.services.comprehension_service import list_trainer_comprehension_overview
+
+    data = await list_trainer_comprehension_overview(ctx, batch_id=batchId)
+    return {"success": True, "data": data}

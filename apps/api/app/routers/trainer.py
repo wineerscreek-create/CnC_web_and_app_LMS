@@ -2124,6 +2124,161 @@ async def trainer_get_evaluation_report(
     return {"success": True, "data": report}
 
 
+@router.get("/evaluations/workspace/overview")
+async def trainer_eval_workspace_overview(
+    batchId: str | None = Query(None),
+    semester: int | None = Query(None),
+    evaluationStatus: str | None = Query(None),
+    search: str | None = Query(None),
+    page: int = Query(1, ge=1),
+    pageSize: int = Query(20, ge=1, le=100),
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    from app.services.trainer_evaluation_workspace import get_workspace_overview
+
+    data = await get_workspace_overview(
+        ctx,
+        batch_id=batchId,
+        semester=semester,
+        evaluation_status=evaluationStatus,
+        search=search,
+        page=page,
+        page_size=pageSize,
+    )
+    return {"success": True, "data": data}
+
+
+@router.get("/evaluations/workspace/student/{student_id}")
+async def trainer_eval_workspace_student(
+    student_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    from app.services.trainer_evaluation_workspace import get_student_workspace
+
+    data = await get_student_workspace(ctx, student_id)
+    return {"success": True, "data": data}
+
+
+@router.post("/evaluations/workspace/student/{student_id}/draft")
+async def trainer_eval_workspace_save_draft(
+    student_id: str,
+    payload: dict[str, Any],
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    from app.services.trainer_evaluation_workspace import save_student_draft
+
+    saved = await save_student_draft(
+        ctx,
+        student_id,
+        parameter_scores=payload.get("parameterScores") or {},
+        trainer_notes=payload.get("trainerNotes"),
+        reason=payload.get("reason"),
+    )
+    return {"success": True, "message": "Draft saved", "data": serialize(saved)}
+
+
+@router.post("/evaluations/workspace/{evaluation_id}/submit")
+async def trainer_eval_workspace_submit(
+    evaluation_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    from app.services.trainer_evaluation_workspace import submit_workspace_evaluation
+
+    locked = await submit_workspace_evaluation(ctx, evaluation_id)
+    return {"success": True, "message": "Evaluation submitted and locked", "data": serialize(locked)}
+
+
+@router.post("/evaluations/workspace/{evaluation_id}/request-revision")
+async def trainer_eval_workspace_request_revision(
+    evaluation_id: str,
+    payload: dict[str, Any],
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    from app.services.trainer_evaluation_workspace import request_workspace_revision
+
+    draft = await request_workspace_revision(
+        ctx,
+        evaluation_id,
+        reason=str(payload.get("reason") or ""),
+    )
+    return {"success": True, "message": "Revision draft created", "data": serialize(draft)}
+
+
+@router.post("/evaluations/workspace/{evaluation_id}/reuse")
+async def trainer_eval_workspace_reuse(
+    evaluation_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    from app.services.trainer_evaluation_workspace import reuse_workspace_evaluation
+
+    draft = await reuse_workspace_evaluation(ctx, evaluation_id)
+    return {"success": True, "message": "New draft created from previous evaluation", "data": serialize(draft)}
+
+
+@router.get("/evaluations/workspace/export/batch-excel")
+async def trainer_export_batch_eedi_excel(
+    batchId: str | None = Query(None),
+    semester: int | None = Query(None),
+    evaluationStatus: str | None = Query(None),
+    search: str | None = Query(None),
+    ctx: ScopeContext = TrainerCtx,
+) -> Response:
+    from app.services.eedi_export_service import generate_batch_or_institution_excel, safe_filename
+
+    xlsx_bytes = await generate_batch_or_institution_excel(
+        ctx, batch_id=batchId, semester=semester, evaluation_status=evaluationStatus, search=search
+    )
+    fname = safe_filename(f"trainer_eedi_batch_{batchId or 'all'}") + ".xlsx"
+    await write_audit(ctx, action="export_eedi_batch_excel", entity_type="eedi_evaluations", entity_id=str(batchId or "all"), detail="Trainer exported batch EEDI Excel")
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@router.get("/evaluations/workspace/student/{student_id}/export/pdf")
+async def trainer_export_student_eedi_pdf(
+    student_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> Response:
+    from uuid import UUID
+    from app.services.eedi_export_service import (
+        build_official_student_report_data,
+        render_student_pdf_bytes,
+        safe_filename,
+    )
+
+    data = await build_official_student_report_data(ctx, UUID(str(student_id)))
+    pdf_bytes = render_student_pdf_bytes(data)
+    fname = safe_filename(f"eedi_report_{data['student']['rollNumber']}") + ".pdf"
+    await write_audit(ctx, action="export_eedi_pdf", entity_type="eedi_evaluations", entity_id=str(student_id), detail="Trainer exported student EEDI PDF")
+    return Response(content=pdf_bytes, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+
+@router.get("/evaluations/workspace/student/{student_id}/export/excel")
+async def trainer_export_student_eedi_excel(
+    student_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> Response:
+    from uuid import UUID
+    from app.services.eedi_export_service import (
+        build_official_student_report_data,
+        render_student_excel_bytes,
+        safe_filename,
+    )
+
+    data = await build_official_student_report_data(ctx, UUID(str(student_id)))
+    xlsx_bytes = render_student_excel_bytes(data)
+    fname = safe_filename(f"eedi_report_{data['student']['rollNumber']}") + ".xlsx"
+    await write_audit(ctx, action="export_eedi_excel", entity_type="eedi_evaluations", entity_id=str(student_id), detail="Trainer exported student EEDI Excel")
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
 
 # --------------------------------------------------------------------------- AI review / override
 @router.get("/ai-scores")

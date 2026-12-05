@@ -480,8 +480,13 @@ class QuizRepository:
         async with get_pg_connection() as conn:
             # Verify student profile and batch
             b_row = await conn.fetchrow(
-                "SELECT batch_id, institution_id FROM student_profiles WHERE user_id = $1",
-                student_user_id
+                """
+                SELECT sp.batch_id, COALESCE(sp.institution_id, u.institution_id) AS institution_id
+                FROM users u
+                LEFT JOIN student_profiles sp ON sp.user_id = u.id
+                WHERE u.id = $1
+                """,
+                student_user_id,
             )
             student_batch_id = b_row["batch_id"] if b_row else None
             student_inst_id = b_row["institution_id"] if b_row else None
@@ -518,9 +523,8 @@ class QuizRepository:
                 is_authorized = bool(
                     quiz["batch_id"] == student_batch_id or
                     (quiz["batch_id"] is None and (
-                        quiz["institution_id"] == student_inst_id or 
-                        quiz["institution_id"] is None or
-                        (ctx.college_id and str(quiz["institution_id"]) == str(ctx.college_id))
+                        quiz["institution_id"] == student_inst_id or
+                        quiz["institution_id"] is None
                     ))
                 )
 
@@ -929,6 +933,32 @@ class QuizRepository:
                 q_uuid, att_id, u_uuid, student_batch_id, student_inst_id,
                 idx, term, e_marks, p_marks, term_pct,
             )
+
+        if eedi_acc:
+            try:
+                from app.services.eedi_performance_service import EediPerformanceService
+                param_evidence: dict[str, float] = {}
+                for (term, _idx), scores in eedi_acc.items():
+                    if len(str(term)) <= 10 and str(term).isupper() and any(ch.isdigit() for ch in str(term)):
+                        p_marks = scores["possible"]
+                        e_marks = max(0.0, scores["earned"])
+                        pct = (e_marks / max(0.01, p_marks)) * 100.0
+                        param_evidence[str(term)] = round((pct / 100.0) * 5.0, 2)
+                if param_evidence:
+                    await EediPerformanceService.process_sync_event(
+                        idempotency_key=f"quiz_attempt:{att_id}",
+                        source_module="quiz",
+                        source_record_id=str(att_id),
+                        participant_user_id=u_uuid,
+                        semester=3,
+                        parameter_evidence=param_evidence,
+                        score_source="AUTOMATIC",
+                        payload={"quiz_id": str(q_uuid), "percentage": pct_score},
+                        conn=conn,
+                    )
+            except Exception as sync_exc:
+                import logging
+                logging.getLogger("app").warning("quiz_eedi_sync_skipped", extra={"error": str(sync_exc), "attempt_id": str(att_id)})
 
         return {
             "attemptId": str(att_id),

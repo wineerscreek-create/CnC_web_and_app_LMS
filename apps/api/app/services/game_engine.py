@@ -516,6 +516,23 @@ class GameEngine:
                         )
                     semester = semester or 1
 
+                if participant_id and parameter_scores:
+                    try:
+                        from app.services.eedi_performance_service import EediPerformanceService
+                        await EediPerformanceService.process_sync_event(
+                            idempotency_key=f"game_attempt:{attempt_id}",
+                            source_module="game",
+                            source_record_id=str(attempt_id),
+                            participant_user_id=participant_id,
+                            semester=int(semester or 3),
+                            parameter_evidence=parameter_scores,
+                            score_source="AUTOMATIC",
+                            payload={"game_id": str(game.get("id")) if game else None, "eedi_score": final_eedi},
+                        )
+                    except Exception as sync_exc:
+                        import logging
+                        logging.getLogger("app.game_engine").warning(f"Game EEDI sync skipped: {sync_exc}")
+
                 if participant_id and trainer_id and course_id:
                     game_title = game.get("title", "Game") if game else "Game"
                     eval_record = await EvaluationRepository.save_evaluation(

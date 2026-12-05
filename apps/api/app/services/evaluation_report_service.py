@@ -185,35 +185,33 @@ async def submit_complete_trainer_evaluation(
             trainer_uuid = _uuid.UUID(str(ctx.user_id))
             sem = int(payload.get("semesterNumber") or 1)
 
-            # Insert or update in eedi_evaluations
+            # Insert immutable versioned evaluation in eedi_evaluations (never overwrite prior submitted/locked versions)
             if course_id:
+                next_ver = await conn.fetchval(
+                    """
+                    SELECT COALESCE(MAX(version_number), 0) + 1
+                    FROM eedi_evaluations
+                    WHERE participant_user_id = $1 AND course_id = $2 AND semester = $3
+                    """,
+                    s_uuid, course_id, sem,
+                )
                 await conn.execute("""
                     INSERT INTO eedi_evaluations (
                         id, participant_user_id, trainer_user_id, institution_id, department_id,
-                        course_id, semester, status, eedi_score, employment_score,
-                        strengths, weaknesses, improvements, trainer_notes, submitted_at, report_data,
+                        course_id, semester, status, evaluation_state, is_locked, version_number,
+                        calculation_version, eedi_score, employment_score,
+                        strengths, weaknesses, improvements, trainer_notes, submitted_at, locked_at, report_data,
                         created_at, updated_at
                     ) VALUES (
                         $1, $2, $3, $4, $5,
-                        $6, $7, 'COMPLETED', $8, $9,
-                        $10, $11, $12, $13, NOW(), $14::jsonb,
+                        $6, $7, 'COMPLETED', 'LOCKED', TRUE, $15,
+                        'eedi-v1', $8, $9,
+                        $10, $11, $12, $13, NOW(), NOW(), $14::jsonb,
                         NOW(), NOW()
                     )
-                    ON CONFLICT (participant_user_id, course_id, semester) DO UPDATE SET
-                        trainer_user_id = EXCLUDED.trainer_user_id,
-                        status = 'COMPLETED',
-                        eedi_score = EXCLUDED.eedi_score,
-                        employment_score = EXCLUDED.employment_score,
-                        strengths = EXCLUDED.strengths,
-                        weaknesses = EXCLUDED.weaknesses,
-                        improvements = EXCLUDED.improvements,
-                        trainer_notes = EXCLUDED.trainer_notes,
-                        submitted_at = NOW(),
-                        report_data = EXCLUDED.report_data,
-                        updated_at = NOW()
                 """, eval_uuid, s_uuid, trainer_uuid, student_row["institution_id"], student_row["department_id"],
                     course_id, sem, overall_score, emp_score,
-                    strengths, weaknesses, improvement_areas, qualitative_notes, _json.dumps(report_doc)
+                    strengths, weaknesses, improvement_areas, qualitative_notes, _json.dumps(report_doc), int(next_ver or 1)
                 )
             else:
                 await conn.execute("""

@@ -122,6 +122,8 @@ async def get_scope_context(request: Request) -> ScopeContext:
                     "collegeId": str(pg_user["institution_id"]) if pg_user.get("institution_id") else None,
                     "departmentId": str(pg_user["department_id"]) if pg_user.get("department_id") else None,
                     "status": str(pg_user["status"]).lower(),
+                    "accountAccessStatus": str(pg_user.get("account_access_status") or "ACTIVE").upper(),
+                    "deactivationReason": pg_user.get("deactivation_reason"),
                     "emailVerified": bool(pg_user.get("email_verified", True)),
                     "mustChangePassword": bool(pg_user.get("must_change_password", False)),
                 }
@@ -192,6 +194,13 @@ async def get_scope_context(request: Request) -> ScopeContext:
         raise Unauthenticated("Account not found")
     if user.get("status") != "active":
         raise Unauthenticated("This account is not active")
+    if str(user.get("accountAccessStatus", "ACTIVE")).upper() in ("FROZEN", "INACTIVE"):
+        req_path = request.url.path
+        if not req_path.endswith("/auth/logout"):
+            reason = user.get("deactivationReason") or "PAYMENT_UNPAID"
+            raise RoleForbidden(
+                f"Account is frozen ({reason}). Please contact your institution administrator or complete fee verification."
+            )
     if settings.EMAIL_VERIFICATION_ENABLED and settings.LOGIN_EMAIL_OTP_ENABLED and not user.get("emailVerified", False):
         raise Unauthenticated("Please verify your email address to continue")
 

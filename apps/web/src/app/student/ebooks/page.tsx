@@ -8,6 +8,7 @@ import { PageHeader } from '@/components/shared/page-header';
 import { ProgressBar } from '@/components/shared/progress-bits';
 import { AsyncSection } from '@/components/shared/state';
 import { UploadEbookModal } from '@/components/ebook/UploadEbookModal';
+import { StudentComprehensionPanel } from '@/components/ebook/StudentComprehensionPanel';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardBody } from '@/components/ui/card';
@@ -28,7 +29,7 @@ const CATEGORIES = [
 export default function StudentEbooksPage() {
   const [search, setSearch] = React.useState('');
   const [category, setCategory] = React.useState('all');
-  const [tab, setTab] = React.useState<'library' | 'my-uploads'>('library');
+  const [tab, setTab] = React.useState<'library' | 'my-uploads' | 'comprehension'>('library');
   const [showUploadModal, setShowUploadModal] = React.useState(false);
 
   const query = useApi<any[]>('/student/ebooks');
@@ -100,9 +101,23 @@ export default function StudentEbooksPage() {
         >
           My Uploads & Requests ({myUploadsQuery.data?.length ?? 0})
         </button>
+        <button
+          type="button"
+          onClick={() => setTab('comprehension')}
+          className={cn(
+            'rounded-lg px-3 py-1.5 text-xs font-semibold transition-all',
+            tab === 'comprehension'
+              ? 'bg-accent/20 text-accent-foreground font-semibold'
+              : 'text-ink-2 hover:text-ink-1'
+          )}
+        >
+          Reading & Listening Assessments
+        </button>
       </div>
 
-      {tab === 'my-uploads' ? (
+      {tab === 'comprehension' ? (
+        <StudentComprehensionPanel />
+      ) : tab === 'my-uploads' ? (
         <div className="space-y-4">
           {(myUploadsQuery.data ?? []).length === 0 ? (
             <div className="rounded-2xl border border-line-soft bg-card p-12 text-center">

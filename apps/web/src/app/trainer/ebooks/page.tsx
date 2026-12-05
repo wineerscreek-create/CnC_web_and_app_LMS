@@ -20,6 +20,7 @@ import * as React from 'react';
 import { toast } from 'sonner';
 
 import { UploadEbookModal } from '@/components/ebook/UploadEbookModal';
+import { TrainerComprehensionPanel } from '@/components/ebook/TrainerComprehensionPanel';
 import { PageHeader } from '@/components/shared/page-header';
 import { AsyncSection } from '@/components/shared/state';
 import { Badge } from '@/components/ui/badge';
@@ -249,6 +250,9 @@ export default function TrainerEbooksPage() {
                 </table>
               </CardBody>
             </Card>
+
+            {/* Reading & Listening Comprehension Assessments */}
+            <TrainerComprehensionPanel ebooks={books.map((b) => ({ id: b.id, title: b.title }))} />
 
             {/* Upload Modal with real PDF handling */}
             <UploadEbookModal

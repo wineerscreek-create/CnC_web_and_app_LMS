@@ -62,6 +62,8 @@ class UserRepository:
                        u.personal_email, u.personal_email_verified, u.personal_email_verified_at,
                        u.avatar_color, u.avatar_url, u.preferences,
                        u.reset_password_token_hash, u.reset_password_token_expires_at,
+                       u.account_access_status, u.activation_source, u.deactivation_reason,
+                       u.manual_override_locked, u.access_updated_at,
                        i.name as college_name, d.name as department_name
                 FROM users u
                 LEFT JOIN institutions i ON i.id = u.institution_id
@@ -83,6 +85,8 @@ class UserRepository:
                        u.personal_email, u.personal_email_verified, u.personal_email_verified_at,
                        u.avatar_color, u.avatar_url, u.preferences,
                        u.reset_password_token_hash, u.reset_password_token_expires_at,
+                       u.account_access_status, u.activation_source, u.deactivation_reason,
+                       u.manual_override_locked, u.access_updated_at,
                        i.name as college_name, d.name as department_name
                 FROM users u
                 LEFT JOIN institutions i ON i.id = u.institution_id

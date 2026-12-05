@@ -61,6 +61,13 @@ interface UserRecord {
   specialization?: string;
   status: string;
   accountStatus: string;
+  accountAccessStatus?: string;
+  paymentStatus?: string;
+  activationSource?: string;
+  deactivationReason?: string | null;
+  manualOverrideLocked?: boolean;
+  accessUpdatedAt?: string | null;
+  rollNumber?: string | null;
   permissions?: string[];
   mustChangePassword?: boolean;
   activationToken?: string;
@@ -81,9 +88,13 @@ interface UsersApiResponse {
 
 export default function SuperAdminUsersPage() {
   const [roleFilter, setRoleFilter] = React.useState<string>('all');
+  const [accessFilter, setAccessFilter] = React.useState<string>('all');
   const [search, setSearch] = React.useState<string>('');
   const [debouncedSearch, setDebouncedSearch] = React.useState<string>('');
   const [page, setPage] = React.useState<number>(1);
+  const [historyUser, setHistoryUser] = React.useState<UserRecord | null>(null);
+  const [historyItems, setHistoryItems] = React.useState<any[]>([]);
+  const [historyLoading, setHistoryLoading] = React.useState(false);
 
   // Modal States
   const [provisionOpen, setProvisionOpen] = React.useState(false);
@@ -173,6 +184,7 @@ export default function SuperAdminUsersPage() {
 
   const query = useApi<UsersApiResponse>('/super-admin/users', {
     role: roleFilter !== 'all' ? roleFilter : undefined,
+    accountAccessStatus: accessFilter !== 'all' ? accessFilter : undefined,
     search: debouncedSearch || undefined,
     page,
     pageSize: 20,
@@ -230,13 +242,31 @@ export default function SuperAdminUsersPage() {
     }
   };
 
-  const handleStatusChange = async (userId: string, action: 'activate' | 'suspend' | 'deactivate') => {
+  const handleStatusChange = async (
+    userId: string,
+    action: 'activate' | 'suspend' | 'deactivate' | 'freeze',
+    reason?: string
+  ) => {
     try {
-      await api.post(`/super-admin/users/${userId}/${action}`);
+      await api.post(`/super-admin/users/${userId}/${action}`, reason ? { reason } : {});
       toast.success(`User successfully updated (${action}).`);
       query.refetch();
     } catch (err: any) {
       toast.error(err.message || `Failed to update user.`);
+    }
+  };
+
+  const openAccessHistory = async (u: UserRecord) => {
+    setHistoryUser(u);
+    setHistoryLoading(true);
+    setHistoryItems([]);
+    try {
+      const res = await api.get<{ items: any[] }>(`/super-admin/users/${u.id}/access-history`);
+      setHistoryItems(res.items ?? []);
+    } catch (err: any) {
+      toast.error(err.message || 'Failed to load access history.');
+    } finally {
+      setHistoryLoading(false);
     }
   };
 
@@ -365,6 +395,19 @@ export default function SuperAdminUsersPage() {
                 <option value="ADMIN">College Admins</option>
                 <option value="SUPER_ADMIN">Super Admins</option>
               </select>
+              <select
+                value={accessFilter}
+                onChange={(e) => {
+                  setAccessFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="px-3 py-1.5 text-xs rounded-lg border border-border bg-card text-foreground font-medium w-full sm:w-auto"
+              >
+                <option value="all">All Access States</option>
+                <option value="ACTIVE">Active Access</option>
+                <option value="FROZEN">Frozen</option>
+                <option value="INACTIVE">Inactive</option>
+              </select>
             </div>
           </div>
         </CardBody>
@@ -434,11 +477,23 @@ export default function SuperAdminUsersPage() {
                       </td>
                       <td className="px-5 py-3.5">
                         <div className="space-y-1">
-                          <Badge tone={getStatusTone(u.accountStatus || u.status)}>
-                            {u.accountStatus === 'pending_verification'
+                          <Badge tone={u.accountAccessStatus === 'FROZEN' || u.accountAccessStatus === 'INACTIVE' ? 'danger' : getStatusTone(u.accountStatus || u.status)}>
+                            {u.accountAccessStatus === 'FROZEN'
+                              ? 'FROZEN'
+                              : u.accountStatus === 'pending_verification'
                               ? 'Pending Activation'
-                              : u.accountStatus || u.status}
+                              : u.accountAccessStatus || u.accountStatus || u.status}
                           </Badge>
+                          {u.role === 'STUDENT' && u.paymentStatus && (
+                            <span className="block text-[10px] text-muted-foreground">
+                              Fee: {u.paymentStatus === 'VERIFIED' ? 'PAID' : u.paymentStatus === 'PENDING' ? 'UNPAID' : u.paymentStatus}
+                            </span>
+                          )}
+                          {u.deactivationReason && (
+                            <span className="block text-[10px] text-rose-500 font-medium">
+                              {u.deactivationReason}
+                            </span>
+                          )}
                           {u.mustChangePassword && (
                             <span className="block text-[10px] text-amber-600 font-medium">
                               Must change pwd
@@ -480,26 +535,44 @@ export default function SuperAdminUsersPage() {
                               </Button>
                             </>
                           )}
-                          {u.status === 'active' && u.role !== 'SUPER_ADMIN' && (
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => handleStatusChange(u.id, 'suspend')}
-                              className="h-7 px-2 text-[11px] text-rose-500 hover:bg-rose-50"
-                            >
-                              Suspend
-                            </Button>
+                          {u.accountAccessStatus !== 'FROZEN' && u.status === 'active' && u.role !== 'SUPER_ADMIN' && (
+                            <>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => handleStatusChange(u.id, 'freeze', 'SUPERADMIN_DEACTIVATED')}
+                                className="h-7 px-2 text-[11px] text-rose-500 hover:bg-rose-50"
+                              >
+                                Freeze
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => handleStatusChange(u.id, 'deactivate', 'SUPERADMIN_DEACTIVATED')}
+                                className="h-7 px-2 text-[11px] text-rose-600 hover:bg-rose-50"
+                              >
+                                Deactivate
+                              </Button>
+                            </>
                           )}
-                          {u.status === 'suspended' && (
+                          {(u.accountAccessStatus === 'FROZEN' || u.status === 'suspended' || u.status === 'inactive') && (
                             <Button
                               variant="secondary"
                               size="sm"
-                              onClick={() => handleStatusChange(u.id, 'activate')}
+                              onClick={() => handleStatusChange(u.id, 'activate', 'SUPERADMIN_ACTIVATED')}
                               className="h-7 px-2 text-[11px] text-emerald-600"
                             >
-                              Reactivate
+                              Activate
                             </Button>
                           )}
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => openAccessHistory(u)}
+                            className="h-7 px-2 text-[11px]"
+                          >
+                            History
+                          </Button>
                         </div>
                       </td>
                     </tr>
@@ -872,6 +945,45 @@ export default function SuperAdminUsersPage() {
                 </Button>
               </div>
             </form>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={Boolean(historyUser)} onOpenChange={(open) => !open && setHistoryUser(null)}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Account Access History — {historyUser?.name}</DialogTitle>
+            <DialogDescription>
+              Audit log of payment-based & Super Admin activation/freeze changes.
+            </DialogDescription>
+          </DialogHeader>
+          {historyLoading ? (
+            <div className="py-8 text-center text-xs text-muted-foreground">Loading history…</div>
+          ) : historyItems.length === 0 ? (
+            <div className="py-8 text-center text-xs text-muted-foreground">No access audit events recorded yet.</div>
+          ) : (
+            <div className="max-h-80 overflow-y-auto divide-y divide-border text-xs">
+              {historyItems.map((h) => (
+                <div key={h.id} className="py-2.5 space-y-0.5">
+                  <div className="flex items-center justify-between font-medium">
+                    <span>
+                      {h.previousAccessStatus || '—'} → {h.newAccessStatus}
+                    </span>
+                    <span className="text-[11px] text-muted-foreground">
+                      {h.createdAt ? formatDate(h.createdAt) : '—'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    Source: {h.activationSource} {h.reason ? `• Reason: ${h.reason}` : ''}
+                  </div>
+                  {h.performedByName && (
+                    <div className="text-[11px] text-muted-foreground">
+                      By: {h.performedByName} ({h.performedByEmail})
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
           )}
         </DialogContent>
       </Dialog>

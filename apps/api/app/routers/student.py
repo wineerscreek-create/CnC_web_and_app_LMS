@@ -6375,3 +6375,48 @@ async def student_get_dashboard_summary(
         college_id=ctx.college_id,
     )
     return {"success": True, "data": summary}
+
+
+@router.get("/eedi")
+async def student_get_own_eedi(
+    ctx: ScopeContext = StudentCtx,
+) -> dict[str, Any]:
+    """Self-only student EEDI performance dashboard (derives identity strictly from ctx.user_id)."""
+    from app.services.student_eedi_service import get_student_own_eedi_performance
+
+    data = await get_student_own_eedi_performance(ctx)
+    return {"success": True, "data": data}
+
+
+@router.get("/eedi/export/pdf")
+async def student_export_own_eedi_pdf(ctx: ScopeContext = StudentCtx) -> Response:
+    from app.services.eedi_export_service import (
+        build_official_student_report_data,
+        render_student_pdf_bytes,
+        safe_filename,
+    )
+
+    data = await build_official_student_report_data(ctx)
+    pdf_bytes = render_student_pdf_bytes(data)
+    fname = safe_filename(f"eedi_report_{data['student']['rollNumber']}") + ".pdf"
+    await write_audit(ctx, action="export_eedi_pdf", entity_type="eedi_evaluations", entity_id=str(ctx.user_id), detail="Student exported own EEDI PDF")
+    return Response(content=pdf_bytes, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+
+@router.get("/eedi/export/excel")
+async def student_export_own_eedi_excel(ctx: ScopeContext = StudentCtx) -> Response:
+    from app.services.eedi_export_service import (
+        build_official_student_report_data,
+        render_student_excel_bytes,
+        safe_filename,
+    )
+
+    data = await build_official_student_report_data(ctx)
+    xlsx_bytes = render_student_excel_bytes(data)
+    fname = safe_filename(f"eedi_report_{data['student']['rollNumber']}") + ".xlsx"
+    await write_audit(ctx, action="export_eedi_excel", entity_type="eedi_evaluations", entity_id=str(ctx.user_id), detail="Student exported own EEDI Excel")
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )

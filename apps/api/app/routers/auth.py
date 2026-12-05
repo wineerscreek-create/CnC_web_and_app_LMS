@@ -234,6 +234,8 @@ async def _find_user_by_identifier(identifier: str) -> dict[str, Any] | None:
         "departmentName": pg_user.get("department_name"),
         "institutionId": pg_user.get("roll_number") or (str(pg_user["institution_id"]) if pg_user.get("institution_id") else None),
         "status": str(pg_user["status"]).lower(),
+        "accountAccessStatus": str(pg_user.get("account_access_status") or "ACTIVE").upper(),
+        "deactivationReason": pg_user.get("deactivation_reason"),
         "emailVerified": bool(pg_user.get("email_verified", True)),
         "personalEmail": pg_user.get("personal_email"),
         "personalEmailVerified": bool(pg_user.get("personal_email_verified", False)),
@@ -561,6 +563,11 @@ async def login(payload: LoginRequest, request: Request, response: Response) -> 
     if user.get("status") == "deactivated":
         raise Unauthenticated(
             "This account has been deactivated. Contact your institution administrator."
+        )
+    if str(user.get("accountAccessStatus", "ACTIVE")).upper() in ("FROZEN", "INACTIVE"):
+        reason = user.get("deactivationReason") or "PAYMENT_UNPAID"
+        raise Unauthenticated(
+            f"Your account is currently frozen ({reason}). Please contact your institution administrator."
         )
     if user.get("status") != "active":
         raise Unauthenticated("This account is not active")
