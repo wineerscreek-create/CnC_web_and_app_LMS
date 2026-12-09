@@ -195,8 +195,19 @@ export async function request<T = any>(path: string, options: RequestOptions = {
   const isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
   const isRaw = raw || isFormData;
 
+  const isPublicAuthPath = [
+    '/auth/login',
+    '/auth/signup',
+    '/auth/forgot-password',
+    '/auth/reset-password',
+    '/auth/verify-email',
+    '/auth/activate',
+    '/auth/resend-otp',
+    '/auth/verify-activation-token',
+  ].some((p) => path === p || path.startsWith(`${p}?`));
+
   const requestHeaders = new Headers(headers as HeadersInit);
-  if (accessToken && !requestHeaders.has('Authorization')) {
+  if (accessToken && !isPublicAuthPath && !requestHeaders.has('Authorization')) {
     requestHeaders.set('Authorization', `Bearer ${accessToken}`);
   }
   if (!isRaw && body !== undefined && !requestHeaders.has('Content-Type')) {
