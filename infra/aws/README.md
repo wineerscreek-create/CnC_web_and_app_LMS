@@ -24,6 +24,7 @@ Manager and are referenced by ARN.
 - `api.task-definition.json`: FastAPI on port 8000, behind the load balancer. Run **exactly one** task for now, because live-exam WebSocket state is kept in memory.
 - `worker.task-definition.json`: the same image, started with `python -m app.workers.worker`.
 - `migrate.task-definition.json`: the same image, started with `python -m app.db.postgres`. Run it as a one-off task before each deploy. The API and worker start with `RUN_MIGRATIONS_ON_STARTUP=false`.
+  After the very first migration run, run the same task once more with the command override `python,-m,app.db.sync_app_role`. That sets the `cnc_lms_app` password from `DATABASE_URL`, so the password is never typed anywhere. To rotate it later, change `DATABASE_URL` in the secret, run this again, then restart the services.
 - `email.task-definition.json`: the Node email service on port 3001, reachable only from the API through ECS Service Connect (`http://email:3001`). `EMAIL_DRY_RUN=true` in staging.
 
 `iam/` holds IAM policies (IAM > Policies > Create policy > JSON):
