@@ -23,6 +23,7 @@ from app.authz.audit import write_security_event
 from app.authz.context import ScopeContext
 from app.authz.roles import DEPARTMENT_BOUND, Role, parse_role
 from app.core.config import settings
+from app.core.request_ip import client_ip
 from app.core.errors import RoleForbidden, ScopeForbidden, Unauthenticated
 from app.core.redis_client import K, get_redis
 from app.core.security import decode_token
@@ -32,10 +33,7 @@ BEARER = "bearer "
 
 
 def _client_ip(request: Request) -> str | None:
-    fwd = request.headers.get("x-forwarded-for")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else None
+    return client_ip(request)
 
 
 async def _bearer_payload(request: Request) -> dict[str, Any]:

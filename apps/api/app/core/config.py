@@ -93,6 +93,11 @@ class Settings(BaseSettings):
     MAX_FAILED_LOGINS: int = 5
     LOCKOUT_MINUTES: int = 15
     LOGIN_RATE_LIMIT: str = "10/minute"
+    # How many reverse proxies in front of the API append to X-Forwarded-For.
+    # 0 = legacy behaviour (trust the left-most entry, which a client can forge).
+    # Set to the real hop count once the proxy chain is confirmed (e.g. 1 behind
+    # a single AWS ALB). Used for rate limits, lockouts and audit logs.
+    TRUSTED_PROXY_HOPS: int = 0
     OTP_TTL_MINUTES: int = 10
     OTP_MAX_SENDS_PER_HOUR: int = 5
 

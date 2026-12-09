@@ -26,6 +26,7 @@ from app.authz.guards import (
 )
 from app.authz.roles import COLLEGE_BOUND, DEPARTMENT_BOUND, ROLE_HOME, ROLE_LABEL, Role, parse_role
 from app.core.config import settings
+from app.core.request_ip import client_ip
 from app.core.errors import (
     Conflict,
     NotFound,
@@ -81,10 +82,7 @@ def _now() -> datetime:
 
 
 def _client_ip(request: Request) -> str | None:
-    forwarded = request.headers.get("x-forwarded-for")
-    return forwarded.split(",")[0].strip() if forwarded else (
-        request.client.host if request.client else None
-    )
+    return client_ip(request)
 
 
 def _set_refresh_cookie(response: Response, token: str, *, remember: bool = False) -> None:

@@ -34,6 +34,7 @@ from app.authz.operations_center_auth import (
     verify_totp,
 )
 from app.core.config import settings
+from app.core.request_ip import client_ip as get_client_ip
 from app.core.logging import get_logger
 from app.db.postgres import get_pg_connection
 from app.services.operations_center_service import OperationsCenterService
@@ -106,7 +107,7 @@ class RevokeSessionRequest(BaseModel):
 async def ops_login(payload: OpsLoginRequest, request: Request, response: Response) -> dict[str, Any]:
     """Isolated Operations Center authentication with Argon2id and mandatory MFA."""
     username_clean = payload.username.strip().lower()
-    client_ip = request.client.host if request.client else "127.0.0.1"
+    client_ip = get_client_ip(request) or "127.0.0.1"
 
     async with get_pg_connection() as conn:
         admin_row = await conn.fetchrow(
@@ -202,7 +203,7 @@ async def ops_login(payload: OpsLoginRequest, request: Request, response: Respon
 async def ops_mfa_setup_initiate(payload: MfaSetupInitiateRequest, request: Request) -> dict[str, Any]:
     """Verify administrator identity and generate fresh RFC 6238 TOTP enrollment secret and backup recovery codes."""
     username_clean = payload.username.strip().lower()
-    client_ip = request.client.host if request.client else "127.0.0.1"
+    client_ip = get_client_ip(request) or "127.0.0.1"
 
     async with get_pg_connection() as conn:
         admin_row = await conn.fetchrow(
@@ -294,7 +295,7 @@ async def ops_mfa_setup_confirm(payload: MfaSetupConfirmRequest, request: Reques
             detail="Invalid 6-digit TOTP verification code. Please ensure your device clock is synchronized and try again.",
         )
 
-    client_ip = request.client.host if request.client else "127.0.0.1"
+    client_ip = get_client_ip(request) or "127.0.0.1"
     admin_id = UUID(session_data["admin_id"])
 
     async with get_pg_connection() as conn:
@@ -646,7 +647,7 @@ async def execute_emergency_action(
             detail="Re-authentication token is invalid or expired. Re-authenticate to perform critical emergency actions.",
         )
 
-    client_ip = request.client.host if request.client else "127.0.0.1"
+    client_ip = get_client_ip(request) or "127.0.0.1"
     try:
         res = await OperationsCenterService.execute_emergency_action(
             action=payload.action,
