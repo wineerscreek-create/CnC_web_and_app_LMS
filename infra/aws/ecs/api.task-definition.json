@@ -1,0 +1,149 @@
+{
+  "family": "skillsharp-staging-api",
+  "requiresCompatibilities": [
+    "FARGATE"
+  ],
+  "networkMode": "awsvpc",
+  "cpu": "512",
+  "memory": "1024",
+  "runtimePlatform": {
+    "cpuArchitecture": "X86_64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "executionRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/skillsharp-staging-ecs-execution",
+  "taskRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/skillsharp-staging-ecs-task",
+  "containerDefinitions": [
+    {
+      "name": "api",
+      "image": "<ACCOUNT_ID>.dkr.ecr.ap-south-1.amazonaws.com/skillsharp-api:<IMAGE_TAG>",
+      "essential": true,
+      "portMappings": [
+        {
+          "name": "api",
+          "containerPort": 8000,
+          "protocol": "tcp",
+          "appProtocol": "http"
+        }
+      ],
+      "environment": [
+        {
+          "name": "ENV",
+          "value": "production"
+        },
+        {
+          "name": "USE_POSTGRES",
+          "value": "true"
+        },
+        {
+          "name": "USE_FAKE_REDIS",
+          "value": "false"
+        },
+        {
+          "name": "RUN_MIGRATIONS_ON_STARTUP",
+          "value": "false"
+        },
+        {
+          "name": "STORAGE_DRIVER",
+          "value": "s3"
+        },
+        {
+          "name": "S3_BUCKET",
+          "value": "<STAGING_BUCKET_NAME>"
+        },
+        {
+          "name": "S3_REGION",
+          "value": "ap-south-1"
+        },
+        {
+          "name": "COOKIE_SECURE",
+          "value": "true"
+        },
+        {
+          "name": "ALLOW_DEV_ENDPOINTS",
+          "value": "false"
+        },
+        {
+          "name": "LOG_LEVEL",
+          "value": "INFO"
+        },
+        {
+          "name": "INSTITUTION_TIMEZONE",
+          "value": "Asia/Kolkata"
+        },
+        {
+          "name": "EMAIL_PROVIDER",
+          "value": "nodemailer"
+        },
+        {
+          "name": "EMAIL_SERVICE_URL",
+          "value": "http://email:3001"
+        },
+        {
+          "name": "EMAIL_VERIFICATION_ENABLED",
+          "value": "true"
+        },
+        {
+          "name": "AI_PROVIDER",
+          "value": "mock"
+        },
+        {
+          "name": "QUEUE_EAGER",
+          "value": "false"
+        },
+        {
+          "name": "PORT",
+          "value": "8000"
+        },
+        {
+          "name": "TRUSTED_PROXY_HOPS",
+          "value": "1"
+        },
+        {
+          "name": "CORS_ORIGINS",
+          "value": "<FRONTEND_ORIGIN>"
+        },
+        {
+          "name": "PUBLIC_WEB_URL",
+          "value": "<FRONTEND_ORIGIN>"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "DATABASE_URL",
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:<ACCOUNT_ID>:secret:skillsharp/staging/api-<SUFFIX>:DATABASE_URL::"
+        },
+        {
+          "name": "REDIS_URL",
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:<ACCOUNT_ID>:secret:skillsharp/staging/api-<SUFFIX>:REDIS_URL::"
+        },
+        {
+          "name": "JWT_SECRET",
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:<ACCOUNT_ID>:secret:skillsharp/staging/api-<SUFFIX>:JWT_SECRET::"
+        },
+        {
+          "name": "EMAIL_SERVICE_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:<ACCOUNT_ID>:secret:skillsharp/staging/api-<SUFFIX>:EMAIL_SERVICE_API_KEY::"
+        }
+      ],
+      "healthCheck": {
+        "command": [
+          "CMD-SHELL",
+          "curl -f http://localhost:8000/health || exit 1"
+        ],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 30
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/skillsharp-staging/api",
+          "awslogs-region": "ap-south-1",
+          "awslogs-stream-prefix": "api",
+          "awslogs-create-group": "true"
+        }
+      }
+    }
+  ]
+}

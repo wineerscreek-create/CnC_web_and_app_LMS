@@ -1,0 +1,85 @@
+{
+  "family": "skillsharp-staging-email",
+  "requiresCompatibilities": [
+    "FARGATE"
+  ],
+  "networkMode": "awsvpc",
+  "cpu": "256",
+  "memory": "512",
+  "runtimePlatform": {
+    "cpuArchitecture": "X86_64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "executionRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/skillsharp-staging-ecs-execution",
+  "taskRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/skillsharp-staging-ecs-task",
+  "containerDefinitions": [
+    {
+      "name": "email",
+      "image": "<ACCOUNT_ID>.dkr.ecr.ap-south-1.amazonaws.com/skillsharp-email:<IMAGE_TAG>",
+      "essential": true,
+      "portMappings": [
+        {
+          "name": "email",
+          "containerPort": 3001,
+          "protocol": "tcp",
+          "appProtocol": "http"
+        }
+      ],
+      "environment": [
+        {
+          "name": "NODE_ENV",
+          "value": "production"
+        },
+        {
+          "name": "PORT",
+          "value": "3001"
+        },
+        {
+          "name": "EMAIL_DRY_RUN",
+          "value": "true"
+        },
+        {
+          "name": "EMAIL_FROM_NAME",
+          "value": "SkillSharp"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "MAILJET_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:<ACCOUNT_ID>:secret:skillsharp/staging/email-<SUFFIX>:MAILJET_API_KEY::"
+        },
+        {
+          "name": "MAILJET_SECRET_KEY",
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:<ACCOUNT_ID>:secret:skillsharp/staging/email-<SUFFIX>:MAILJET_SECRET_KEY::"
+        },
+        {
+          "name": "EMAIL_SERVICE_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:<ACCOUNT_ID>:secret:skillsharp/staging/email-<SUFFIX>:EMAIL_SERVICE_API_KEY::"
+        },
+        {
+          "name": "EMAIL_FROM",
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:<ACCOUNT_ID>:secret:skillsharp/staging/email-<SUFFIX>:EMAIL_FROM::"
+        }
+      ],
+      "healthCheck": {
+        "command": [
+          "CMD-SHELL",
+          "wget -qO- http://localhost:3001/health || exit 1"
+        ],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 20
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/skillsharp-staging/email",
+          "awslogs-region": "ap-south-1",
+          "awslogs-stream-prefix": "email",
+          "awslogs-create-group": "true"
+        }
+      }
+    }
+  ]
+}

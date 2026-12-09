@@ -1,0 +1,47 @@
+# Build the API and email-service images and push them to Amazon ECR (staging).
+#
+# Manual only: it never runs on push. Start it from GitHub > Actions >
+# "AWS ECR push (staging)" > Run workflow, once the AWS side in
+# infra/aws/README.md exists. It signs in to AWS with GitHub OIDC, so no AWS
+# keys are stored in GitHub. Set these repository *variables* (not secrets):
+#   AWS_ECR_PUSH_ROLE_ARN  e.g. arn:aws:iam::<account>:role/skillsharp-github-ecr-push
+#   AWS_REGION             ap-south-1
+name: AWS ECR push (staging)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # lets the job ask GitHub for an OIDC token for AWS
+  contents: read
+
+concurrency:
+  group: aws-ecr-push
+  cancel-in-progress: false
+
+jobs:
+  push:
+    if: ${{ vars.AWS_ECR_PUSH_ROLE_ARN != '' }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - repository: skillsharp-api
+            context: apps/api
+          - repository: skillsharp-email
+            context: apps/email-service
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ECR_PUSH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'ap-south-1' }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push ${{ matrix.repository }}
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ matrix.repository }}:${{ github.sha }}
+        run: |
+          docker build -t "$IMAGE" "${{ matrix.context }}"
+          docker push "$IMAGE"
+          echo "Pushed $IMAGE" >> "$GITHUB_STEP_SUMMARY"

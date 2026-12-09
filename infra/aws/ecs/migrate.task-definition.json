@@ -1,0 +1,60 @@
+{
+  "family": "skillsharp-staging-migrate",
+  "requiresCompatibilities": [
+    "FARGATE"
+  ],
+  "networkMode": "awsvpc",
+  "cpu": "256",
+  "memory": "512",
+  "runtimePlatform": {
+    "cpuArchitecture": "X86_64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "executionRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/skillsharp-staging-ecs-execution",
+  "taskRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/skillsharp-staging-ecs-task",
+  "containerDefinitions": [
+    {
+      "name": "migrate",
+      "image": "<ACCOUNT_ID>.dkr.ecr.ap-south-1.amazonaws.com/skillsharp-api:<IMAGE_TAG>",
+      "essential": true,
+      "command": [
+        "python",
+        "-m",
+        "app.db.postgres"
+      ],
+      "environment": [
+        {
+          "name": "ENV",
+          "value": "production"
+        },
+        {
+          "name": "USE_POSTGRES",
+          "value": "true"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "MIGRATION_DATABASE_URL",
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:<ACCOUNT_ID>:secret:skillsharp/staging/api-<SUFFIX>:MIGRATION_DATABASE_URL::"
+        },
+        {
+          "name": "DATABASE_URL",
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:<ACCOUNT_ID>:secret:skillsharp/staging/api-<SUFFIX>:DATABASE_URL::"
+        },
+        {
+          "name": "JWT_SECRET",
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:<ACCOUNT_ID>:secret:skillsharp/staging/api-<SUFFIX>:JWT_SECRET::"
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/skillsharp-staging/migrate",
+          "awslogs-region": "ap-south-1",
+          "awslogs-stream-prefix": "migrate",
+          "awslogs-create-group": "true"
+        }
+      }
+    }
+  ]
+}
