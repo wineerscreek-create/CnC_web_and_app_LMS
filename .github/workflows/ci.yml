@@ -1,0 +1,151 @@
+# Continuous integration: checks every push and pull request. It never deploys.
+#
+# Jobs (they run in parallel):
+#   api            Postgres 16 + Redis 7, apply all migrations to an EMPTY database,
+#                  then run the backend tests
+#   email-service  Node tests for the email microservice
+#   web            Next.js lint, typecheck and unit tests
+#   compose        build every image and start the whole stack with docker compose
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/api
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: cnc_ci
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d cnc_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      # Throwaway CI database and a CI-only secret: no real credentials here.
+      ENV: test
+      USE_POSTGRES: "true"
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/cnc_ci
+      MIGRATION_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/cnc_ci
+      REDIS_URL: redis://localhost:6379/0
+      JWT_SECRET: ci-only-test-secret-not-used-anywhere-else
+      STORAGE_DRIVER: local
+      EMAIL_PROVIDER: console
+      AI_PROVIDER: mock
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: apps/api/requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Apply all migrations to an empty database
+        run: python -m app.db.postgres
+      - name: Check every migration was applied
+        run: |
+          expected=$(ls migrations/*.sql | wc -l)
+          applied=$(python - <<'PY'
+          import asyncio, asyncpg, os
+          async def main():
+              conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+              print(await conn.fetchval("SELECT count(*) FROM schema_migrations"))
+              await conn.close()
+          asyncio.run(main())
+          PY
+          )
+          echo "migration files: $expected, applied: $applied"
+          test "$expected" = "$applied"
+      - name: Run backend tests
+        # test_quiz_lms_integration.py needs a local conftest.py that is not in the repo.
+        run: >-
+          python -m pytest -p tests.shared_fixtures
+          -o asyncio_default_fixture_loop_scope=function
+          -W ignore tests/
+          --ignore=tests/test_quiz_lms_integration.py
+          -rfE
+
+  email-service:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/email-service
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/email-service/package-lock.json
+      - run: npm ci
+      - run: npm test
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create a CI-only .env
+        run: |
+          cp .env.example .env
+          sed -i "s/^JWT_SECRET=.*/JWT_SECRET=$(openssl rand -hex 32)/" .env
+          sed -i "s/^EMAIL_SERVICE_API_KEY=.*/EMAIL_SERVICE_API_KEY=$(openssl rand -hex 16)/" .env
+      - name: Build and start the stack
+        run: docker compose up --build --detach --wait --wait-timeout 300
+      - name: Smoke test
+        run: |
+          curl --fail --silent --show-error http://localhost:8000/health
+          curl --fail --silent --show-error --output /dev/null http://localhost:3000/
+          curl --fail --silent --show-error http://localhost:3000/api/v1/home/overview > /dev/null
+          echo "API, web and the web-to-API proxy all respond"
+      - name: Show logs if something failed
+        if: failure()
+        run: docker compose logs --no-color --tail 200
+      - name: Stop the stack
+        if: always()
+        run: docker compose down --volumes
