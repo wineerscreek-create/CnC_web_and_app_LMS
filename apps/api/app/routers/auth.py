@@ -111,9 +111,8 @@ def _clear_refresh_cookie(response: Response) -> None:
 def _public_user(user: dict[str, Any]) -> dict[str, Any]:
     role = parse_role(user["role"])
     uid = user.get("id") or user.get("_id")
+    # Roles come only from the database (see _find_user_by_identifier); no per-email overrides.
     available_roles = list(user.get("availableRoles") or [str(role)])
-    if user.get("email") in ("winfred@gmail.com", "anubhav@gmail.com") and "TRAINER" not in available_roles:
-        available_roles.append("TRAINER")
     return {
         "id": str(uid),
         "name": user.get("name"),
