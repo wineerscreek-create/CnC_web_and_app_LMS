@@ -28,7 +28,7 @@ from app.core.logging import configure_logging, get_logger
 from app.core.redis_client import close_redis, ping_redis
 # MongoDB indexes removed - PostgreSQL is single persistent store
 # MongoDB driver removed
-from app.db.postgres import close_postgres, connect_to_postgres, ping_postgres, run_migrations
+from app.db.postgres import close_postgres, connect_to_postgres, ping_postgres, run_migrations, verify_migrations_applied
 from app.routers import (
     admin,
     ai,
@@ -62,8 +62,12 @@ async def lifespan(app: FastAPI):
         pg_ok = await ping_postgres()
         if not pg_ok:
             raise RuntimeError("PostgreSQL ping failed after connecting pool.")
-        applied = await run_migrations()
-        log.info("postgres_lifecycle_ready", extra={"connected": True, "migrations_applied": len(applied)})
+        if settings.RUN_MIGRATIONS_ON_STARTUP:
+            applied = await run_migrations()
+            log.info("postgres_lifecycle_ready", extra={"connected": True, "migrations_applied": len(applied)})
+        else:
+            pending = await verify_migrations_applied()
+            log.info("postgres_lifecycle_ready", extra={"connected": True, "migrations_pending": len(pending)})
     except Exception as err:
         log.error("postgres_startup_failed", extra={"error": str(err)})
         raise RuntimeError(f"PostgreSQL connection is required for operation: {err}") from err

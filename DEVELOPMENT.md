@@ -73,7 +73,7 @@ then run the tests from `apps/api` in Git Bash:
 docker compose up -d postgres redis
 cd apps/api
 python -m venv .venv && source .venv/Scripts/activate     # PowerShell: .venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements-dev.txt                        # app + test tools
 export DATABASE_URL=postgresql://postgres:postgres@localhost:5433/cnc
 export MIGRATION_DATABASE_URL=$DATABASE_URL REDIS_URL=redis://localhost:6380/0 ENV=test PYTHONPATH=.
 python -m app.db.postgres                                  # apply all migrations
@@ -91,6 +91,25 @@ cd apps/email-service && npm ci && npm test
 ```
 
 GitHub runs all of these automatically on every push (`.github/workflows/ci.yml`).
+
+## Database migrations
+
+Migrations are the numbered `.sql` files in `apps/api/migrations/`. Each one runs once; the
+`schema_migrations` table records which have run.
+
+- By default (`RUN_MIGRATIONS_ON_STARTUP=true`) the API and worker apply any new migration
+  when they start. This is how Render and the local stack work today.
+- To run them yourself, as a separate step, from `apps/api`: `python -m app.db.postgres`.
+  On AWS this will be a one-off task that runs before each deploy; the app then starts with
+  `RUN_MIGRATIONS_ON_STARTUP=false`, only checks that nothing is pending, and does not need
+  the schema-owner `MIGRATION_DATABASE_URL`. `/health/ready` reports `migrations_ready`.
+
+## WebSockets
+
+Live exams, the trainer monitor, messaging and live classes open WebSockets straight to the
+API (Next.js cannot proxy them). The address comes from `NEXT_PUBLIC_WS_URL`, set when the
+web app is built, for example `wss://api.your-domain.com`. Locally you can leave it empty:
+the browser uses port 8000 on the same host.
 
 ## Common problems
 

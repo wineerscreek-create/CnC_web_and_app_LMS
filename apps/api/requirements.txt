@@ -31,10 +31,10 @@ reportlab==4.2.5
 # ---- HTTP client (AI providers, webhooks) ----
 httpx==0.28.1
 
-# ---- Dev / test ----
-pytest==8.3.4
-pytest-asyncio==0.25.2
+# ---- Local/dev fallbacks imported by app code (never used when ENV=production) ----
+# app/core/redis_client.py imports fakeredis when USE_FAKE_REDIS=true;
+# app/db/mongo.py imports mongomock_motor for the legacy in-memory store.
 mongomock-motor==0.0.34
 fakeredis==2.26.2
-ruff==0.8.6
-mypy==1.14.1
+
+# Test and lint tools live in requirements-dev.txt (not installed in production images).

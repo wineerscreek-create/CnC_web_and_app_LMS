@@ -57,6 +57,11 @@ class Settings(BaseSettings):
     # ---------- PostgreSQL (Primary Production Database) ----------
     DATABASE_URL: str = "postgresql://postgres@localhost:5432/cnc"
     MIGRATION_DATABASE_URL: str | None = None
+    # true (default): the API and worker apply pending migrations when they start.
+    # false: migrations run as a separate step (python -m app.db.postgres) before
+    # deploy, e.g. an ECS one-off task; the app then only checks they are applied
+    # and does not need MIGRATION_DATABASE_URL.
+    RUN_MIGRATIONS_ON_STARTUP: bool = True
     USE_POSTGRES: bool = True
     PG_POOL_MIN_SIZE: int = 5
     PG_POOL_MAX_SIZE: int = 20
@@ -201,7 +206,9 @@ class Settings(BaseSettings):
 
         if not rt_url or "postgresql" not in rt_url or not rt_parsed or not rt_parsed.hostname or not rt_parsed.path.lstrip("/"):
             problems.append("DATABASE_URL must be a valid PostgreSQL connection string with host and database in production")
-        if not mig_url or "postgresql" not in mig_url or not mig_parsed or not mig_parsed.hostname or not mig_parsed.path.lstrip("/"):
+        if not mig_url and not self.RUN_MIGRATIONS_ON_STARTUP:
+            pass  # migrations run as a separate step; the schema-owner URL is not needed here
+        elif not mig_url or "postgresql" not in mig_url or not mig_parsed or not mig_parsed.hostname or not mig_parsed.path.lstrip("/"):
             problems.append("MIGRATION_DATABASE_URL must be configured as a valid PostgreSQL connection string with host and database in production")
         elif mig_url == rt_url:
             problems.append("MIGRATION_DATABASE_URL must not be identical to DATABASE_URL in production (least-privilege role separation required)")

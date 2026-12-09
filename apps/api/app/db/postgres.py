@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, AsyncGenerator
 from urllib.parse import parse_qs, urlparse
 import asyncpg
@@ -177,14 +178,8 @@ def are_migrations_ready() -> bool:
     return _migrations_ready
 
 
-async def run_migrations() -> list[str]:
-    """Run pending database migrations safely using PostgreSQL advisory locks.
-
-    Guarantees concurrency safety across multiple API replicas and worker instances.
-    Each migration file is executed once inside an atomic transaction.
-    """
-    from pathlib import Path
-
+def _locate_migrations_dir() -> Path | None:
+    """Find the migrations folder (works locally, on Render and in containers)."""
     possible_paths = [
         # Relative to current working directory (e.g. /app or /opt/render/project/src/apps/api)
         Path("migrations"),
@@ -231,6 +226,19 @@ async def run_migrations() -> list[str]:
             raise RuntimeError(
                 f"PostgreSQL migration directory could not be located. Searched: {searched_candidates}"
             )
+        return None
+
+    return migrations_dir
+
+
+async def run_migrations() -> list[str]:
+    """Run pending database migrations safely using PostgreSQL advisory locks.
+
+    Guarantees concurrency safety across multiple API replicas and worker instances.
+    Each migration file is executed once inside an atomic transaction.
+    """
+    migrations_dir = _locate_migrations_dir()
+    if migrations_dir is None:
         return []
 
     log.info("migrations_dir_detected", extra={"path": str(migrations_dir)})
@@ -328,6 +336,50 @@ async def run_migrations() -> list[str]:
     return applied_migrations
 
 
+async def verify_migrations_applied() -> list[str]:
+    """Check (read-only) that every migration file is recorded as applied.
+
+    Used when RUN_MIGRATIONS_ON_STARTUP is false, i.e. migrations are run as a
+    separate step (``python -m app.db.postgres``) before the app starts.
+    Returns the names of pending migrations; marks migrations ready when none.
+    Never raises: a failed check is logged and reported through /health/ready.
+    """
+    global _migrations_ready
+    migrations_dir = _locate_migrations_dir()
+    if migrations_dir is None:
+        return []
+    expected = [f.name for f in sorted(migrations_dir.glob("*.sql"))]
+    try:
+        pool = await get_or_create_pg_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch("SELECT version FROM schema_migrations")
+    except Exception as exc:
+        log.warning("migration_check_failed", extra={"error": str(exc)})
+        return expected
+    applied = {r["version"] for r in rows}
+    pending = [name for name in expected if name not in applied]
+    if pending:
+        log.warning("migrations_pending", extra={"count": len(pending), "files": pending})
+    else:
+        _migrations_ready = True
+        log.info("migrations_verified", extra={"count": len(expected)})
+    return pending
+
+
+async def _run_migrations_cli() -> None:
+    """Entry point for ``python -m app.db.postgres``: apply pending migrations and exit."""
+    from app.core.logging import configure_logging
+
+    configure_logging()
+    try:
+        applied = await run_migrations()
+        print(f"Migrations complete. Newly applied: {len(applied)}")
+        for name in applied:
+            print(f"  - {name}")
+    finally:
+        await close_postgres()
+
+
 if __name__ == "__main__":
     import asyncio
-    asyncio.run(run_migrations())
+    asyncio.run(_run_migrations_cli())

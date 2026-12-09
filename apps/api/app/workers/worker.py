@@ -14,7 +14,7 @@ import time
 from app.core.config import settings
 from app.core.logging import configure_logging, get_logger
 from app.core.redis_client import close_redis, ping_redis
-from app.db.postgres import close_postgres, connect_to_postgres, ping_postgres, run_migrations
+from app.db.postgres import close_postgres, connect_to_postgres, ping_postgres, run_migrations, verify_migrations_applied
 from app.workers import jobs  # noqa: F401  (registers every handler)
 from app.workers.queue import (
     acknowledge,
@@ -73,8 +73,12 @@ async def main() -> None:
         await connect_to_postgres()
         if not await ping_postgres():
             raise RuntimeError("PostgreSQL ping failed in worker.")
-        applied = await run_migrations()
-        log.info("worker_postgres_ready", extra={"connected": True, "migrations_applied": len(applied)})
+        if settings.RUN_MIGRATIONS_ON_STARTUP:
+            applied = await run_migrations()
+            log.info("worker_postgres_ready", extra={"connected": True, "migrations_applied": len(applied)})
+        else:
+            pending = await verify_migrations_applied()
+            log.info("worker_postgres_ready", extra={"connected": True, "migrations_pending": len(pending)})
     except Exception as err:
         log.error("worker_postgres_failed", extra={"error": str(err)})
         raise RuntimeError(f"PostgreSQL connection required for worker: {err}") from err
