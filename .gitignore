@@ -111,6 +111,7 @@ apps/api/tests/*
 !apps/api/tests/test_offline_first_backend.py
 !apps/api/tests/test_quiz_lms_integration.py
 !apps/api/tests/test_quiz_proctoring_integration.py
+!apps/api/tests/test_snapshot_storage.py
 !apps/api/tests/test_institute_messaging_system.py
 !apps/api/tests/test_trainer_profile_and_password_reset.py
 !apps/api/tests/test_quiz_timing_modes.py

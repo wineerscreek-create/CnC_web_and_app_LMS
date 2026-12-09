@@ -11,6 +11,7 @@ import jwt
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, status, Query
 from starlette.websockets import WebSocketState
 
+from app.services.snapshot_storage import snapshot_as_url
 from app.authz.context import ScopeContext
 from app.authz.guards import require_role, verify_ws_token_session
 from app.authz.roles import Role
@@ -588,7 +589,7 @@ async def get_latest_snapshots_for_candidates(
             "attemptId": str(r["attempt_id"]) if r["attempt_id"] else None,
             "timestamp": r["snapshot_timestamp"].isoformat() if r["snapshot_timestamp"] else None,
             "eventType": r["event_type"],
-            "imageData": r["image_data"],
+            "imageData": await snapshot_as_url(r["image_data"]),
         }
         for r in rows
     }
@@ -630,7 +631,7 @@ async def get_student_historical_snapshots(
                     "attemptId": str(r["attempt_id"]) if r["attempt_id"] else None,
                     "timestamp": r["snapshot_timestamp"].isoformat() if r["snapshot_timestamp"] else None,
                     "eventType": r["event_type"],
-                    "imageData": r["image_data"],
+                    "imageData": await snapshot_as_url(r["image_data"]),
                 }
                 for r in rows
             ]

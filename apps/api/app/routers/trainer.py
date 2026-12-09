@@ -76,6 +76,7 @@ from app.services import analytics
 from app.services import analytics, chat_service
 from app.services.notifications import Kind, notify
 from app.services.scoring import PILLAR_LABELS, PILLARS, pillar_scores_from_parameters
+from app.services.snapshot_storage import snapshot_as_data_url
 from app.services.storage import signed_url
 from app.services.storage import Keys, get_storage, put_object, signed_url
 from app.repositories.assignment_quiz_repo import AssignmentRepository, QuizRepository, _safe_uuid
@@ -2884,7 +2885,7 @@ async def export_trainer_assessment_excel_batch_scoped(
                             cell.font = Font(name="Calibri", size=8, color="475569")
                             cell.alignment = Alignment(horizontal="center", vertical="bottom", wrap_text=True)
                             try:
-                                raw_b64 = (s_item["image_data"] or "").split(",")[-1].strip()
+                                raw_b64 = (await snapshot_as_data_url(s_item["image_data"]) or "").split(",")[-1].strip()
                                 img_bytes = base64.b64decode(raw_b64)
                                 pil_img = PILImage.open(io.BytesIO(img_bytes))
                                 ow, oh = pil_img.size
@@ -3110,7 +3111,7 @@ async def export_trainer_assessment_excel(
             if slot_idx < len(rep_snapshots):
                 snap = rep_snapshots[slot_idx]
                 ts_str = _fmt_ts(snap.get("timestamp"))
-                img_data = snap.get("imageData") or snap.get("image_data") or ""
+                img_data = await snapshot_as_data_url(snap.get("imageData") or snap.get("image_data")) or ""
 
                 cell.value = f"\n\n\n\n\n{ts_str}"
                 cell.font = Font(name="Calibri", size=8, color="475569")

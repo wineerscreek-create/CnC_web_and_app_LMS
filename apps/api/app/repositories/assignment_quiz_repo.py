@@ -1202,6 +1202,9 @@ class QuizRepository:
         if not q_uuid:
             raise NotFound("Assessment not found")
 
+        from app.services.snapshot_storage import store_snapshot_image
+        stored_image = await store_snapshot_image(q_uuid, u_uuid, image_data)
+
         async with get_pg_connection() as conn:
             if not att_uuid:
                 att_row = await conn.fetchrow(
@@ -1225,7 +1228,7 @@ class QuizRepository:
                     $1, $2, $3, $4, $5, $6, $7, NOW()
                 )
                 """,
-                snap_id, q_uuid, u_uuid, att_uuid, now_ts, str(event_type)[:64], image_data
+                snap_id, q_uuid, u_uuid, att_uuid, now_ts, str(event_type)[:64], stored_image
             )
             if att_uuid:
                 await conn.execute(

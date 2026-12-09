@@ -253,6 +253,8 @@ class AssessmentHub:
                 q_uuid = _safe_uuid(quiz_id)
                 u_uuid = _safe_uuid(user_id)
                 if q_uuid and u_uuid:
+                    from app.services.snapshot_storage import store_snapshot_image
+                    stored_frame = await store_snapshot_image(q_uuid, u_uuid, frame)
                     async with get_pg_connection() as conn:
                         att_row = await conn.fetchrow(
                             """
@@ -283,7 +285,7 @@ class AssessmentHub:
                                     gen_random_uuid(), $1, $2, $3, NOW(), $4, $5, NOW()
                                 )
                                 """,
-                                q_uuid, u_uuid, att_id, str(event_type)[:64], frame
+                                q_uuid, u_uuid, att_id, str(event_type)[:64], stored_frame
                             )
                             if att_id:
                                 await conn.execute(

@@ -597,6 +597,8 @@ class OfflineRepository:
                                 snap_data = snap.get("imageData") or snap.get("frame") or snap.get("image") or ""
                                 evt_type = snap.get("eventType") or "PERIODIC"
                                 if snap_data:
+                                    from app.services.snapshot_storage import store_snapshot_image
+                                    snap_data = await store_snapshot_image(quiz_id, u_uuid, snap_data)
                                     await conn.execute(
                                         """
                                         INSERT INTO quiz_camera_snapshots (
