@@ -175,6 +175,7 @@ CREATE TABLE IF NOT EXISTS student_profiles (
     department_id UUID NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
     batch_id UUID REFERENCES batches(id) ON DELETE SET NULL,
     avatar_url TEXT,
+    current_semester INT DEFAULT 1,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT uq_student_roll_per_institution UNIQUE (institution_id, roll_number)
