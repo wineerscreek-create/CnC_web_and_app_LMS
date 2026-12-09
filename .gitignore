@@ -1,7 +1,7 @@
 # ============================================================================
-# WINNERS CREEK LMS — PRODUCTION GITIGNORE
-# Only production application source code and deployment configs are tracked.
-# Development reports, test suites, and temporary artifacts remain local only.
+# WINNERS CREEK LMS — HARDENED PRODUCTION GITIGNORE
+# Only production application source code, migrations, tests, and safe
+# public/module documentation are tracked.
 # ============================================================================
 
 # 1. Dependencies & Package Managers
@@ -12,13 +12,15 @@ node_modules/
 # 2. Next.js & Frontend Build Outputs
 .next/
 **/.next/
+out/
 dist/
 build/
+.turbo/
 coverage/
 *.tsbuildinfo
 *.zip
 
-# 3. Python Runtime & Caches
+# 3. Python Runtime, Virtual Environments & Caches
 __pycache__/
 **/__pycache__/
 *.py[cod]
@@ -26,20 +28,27 @@ __pycache__/
 .venv/
 venv/
 env/
+*.egg-info/
 .pytest_cache/
 **/.pytest_cache/
 .mypy_cache/
+.ruff_cache/
 
-# 4. Environment & Secrets (Never commit credentials)
+# 4. Environment, Secrets & Credentials (Never commit credentials)
 .env
 .env.*
 *.env
 !.env.example
 !.env.local.example
+.dev.vars
+**/.dev.vars
+!.dev.vars.example
 *.pem
 *.key
 *.pfx
-
+*.p12
+credentials*.json
+*service-account*.json
 
 # 5. Runtime Storage & Ephemeral Uploads
 apps/api/.storage/
@@ -50,7 +59,7 @@ apps/api/static/
 *.json.bak
 apps/api/course_audit_output.json
 
-# 6. Documentation, Audit Reports & Development Logs
+# 6. Internal Reports, Audits, Plans & Generated Documentation
 docs/
 doc/
 reports/
@@ -58,43 +67,42 @@ reports/
 *_AUDIT.md
 *_VERIFICATION.md
 *_ROADMAP.md
+*_PLAN.md
+*_GUIDE.md
+*_ANALYSIS.md
+*_COMPARISON.md
+*_RESULTS.md
+*_REVIEW.md
 *_DIFF.md
 *_INVENTORY.md
 *_DOCUMENTATION.md
 *_BLOCKERS.md
+*_FIXES.md
+*_DEFECTS.md
+ARYA_*.md
+CNC_LMS_*.md
+QUIZ_*.md
+MESSAGING_*.md
+OFFLINE_FIRST_*.md
+TRAINER_PROFILE_*.md
+IMPLEMENTATION_PLAN.md
+DATABASE_MIGRATION_PLAN.md
+HISTORICAL_DATA_MIGRATION_PLAN.md
+REGRESSION_TEST_PLAN.md
 !README.md
 !**/README.md
-!CNC_LMS_UNIVERSAL_MOBILE_RESPONSIVENESS_REPORT.md
-!CNC_LMS_GLOBAL_AI_AND_ERROR_REPAIR_REPORT.md
-!QUIZ_LMS_INTEGRATION_AUDIT.md
-!QUIZ_LMS_INTEGRATION_ARCHITECTURE.md
-!ARYA_STUDENT_PASSWORD_RESET_REPORT.md
-!ARYA_PRODUCTION_PASSWORD_RESET_AUDIT.md
-!QUIZ_LMS_SECURITY_AUDIT.md
-!QUIZ_LMS_TEST_REPORT.md
-!QUIZ_LMS_INTEGRATION_GUIDE.md
-!QUIZ_IMPLEMENTATION_REPORT.md
-!QUIZ_TEST_RESULTS.md
-!QUIZ_SECURITY_VERIFICATION.md
-!QUIZ_DEPLOYMENT_GUIDE.md
-!QUIZ_FEATURE_COMPARISON.md
-!QUIZ_LMS_IMPLEMENTATION_ROADMAP.md
-!QUIZ_MOBILE_FIX_REPORT.md
-!QUIZ_TIMER_IMPLEMENTATION_REPORT.md
-!MESSAGING_IMPLEMENTATION_REPORT.md
-!MESSAGING_SECURITY_AUDIT.md
-!MESSAGING_TEST_RESULTS.md
-!MESSAGING_DEPLOYMENT_GUIDE.md
-!ARYA_STUDENT_PASSWORD_RESET_REPORT.md
-!TRAINER_PROFILE_IMPLEMENTATION_REPORT.md
-!TRAINER_PROFILE_TEST_RESULTS.md
+!**/THIRD_PARTY_NOTICES.md
+!apps/game/**/INTEGRATION.md
+!apps/quiz-system-v17-cloudflare/**/DEPLOYMENT.md
 
-# 7. Scratch & Temporary Development Directories
+# 7. Scratch, Logs & Temporary Development Files
 scratch/
 **/scratch/
 scratch_*
 **/scratch_*
 *.log
+npm-debug.log*
+yarn-debug.log*
 audit_output.txt
 **/audit_output.txt
 
@@ -106,6 +114,32 @@ apps/api/tests/*
 !apps/api/tests/test_institute_messaging_system.py
 !apps/api/tests/test_trainer_profile_and_password_reset.py
 !apps/api/tests/test_quiz_timing_modes.py
+!apps/api/tests/test_first_login_personal_email.py
+!apps/api/tests/test_login_email_otp_toggle.py
+!apps/api/tests/test_assessment_engine_redesign.py
+!apps/api/tests/test_attendance_messaging_production.py
+!apps/api/tests/test_assessment_excel_camera_warnings.py
+!apps/api/tests/test_assessment_engine_sync_audit.py
+!apps/api/tests/test_excel_export_and_feedback.py
+!apps/api/tests/test_assessment_persistence_independent_verification.py
+!apps/api/tests/test_decentralized_offline_exam.py
+!apps/api/tests/test_assessment_reports_and_notifications.py
+!apps/api/tests/test_answer_locking_and_grace.py
+!apps/api/tests/test_p0_offline_and_concurrency.py
+!apps/api/tests/test_monitor_lifecycle_and_scale.py
+!apps/api/tests/test_phase15_reports_and_approvals.py
+!apps/api/tests/test_consolidated_quiz_phases.py
+!apps/api/tests/test_p0_migration_035_reconciliation.py
+!apps/api/tests/test_export_dedup_and_status_lifecycle.py
+!apps/api/tests/test_submission_grace_period_lifecycle.py
+!apps/api/tests/test_media_branding_and_persistence.py
+!apps/api/tests/test_csv_shuffle_and_eedi_registry.py
+!apps/api/tests/test_phase2_access_freeze.py
+!apps/api/tests/test_phase3_eedi_engine.py
+!apps/api/tests/test_phase_f_trainer_workspace.py
+!apps/api/tests/test_phase_g_admin_superadmin_eedi.py
+!apps/api/tests/test_phase_h_student_eedi.py
+!apps/api/tests/test_phase_i_eedi_exports.py
 apps/api/test_*.py
 apps/api/audit_*.py
 apps/api/verify_*.py
@@ -147,8 +181,13 @@ apps/game/email-games/email-games/tests/
 .DS_Store
 Thumbs.db
 
-# 12. Database Dumps & Local Data Files
+# 12. Database Dumps, Generated Audits & Local Data Files
 backups/
 **/backups/
+2026-11-30T16_29Z/
 *.dump
+*.sql.bak
 *.xlsx
+cnc.sql
+route_inventory.json
+CNC_LMS_*_RESULTS.csv

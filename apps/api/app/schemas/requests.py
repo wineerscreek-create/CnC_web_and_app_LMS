@@ -150,10 +150,48 @@ class GameAttemptRequest(Base):
 
 
 class QuizAttemptRequest(Base):
-    answers: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
+    answers: list[dict[str, Any]] | dict[str, Any] = Field(default_factory=list)
     durationSeconds: Annotated[int, Field(ge=0, le=14400)] = 0
     deviceId: str | None = None
     warnings: list[dict[str, Any]] = Field(default_factory=list)
+    submissionReason: str | None = None
+
+
+class DraftAnswerRequest(Base):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    questionId: str | int | None = None
+    question_id: str | int | None = None
+    answer: Any = None
+    selectedOptions: list[Any] | None = None
+    numericalAnswer: str | int | float | None = None
+    optionId: str | int | None = None
+    markedForReview: bool = False
+    marked_for_review: bool = False
+    lock: bool = False
+    isLocked: bool = False
+    is_locked: bool = False
+    action: str | None = None
+    saveAction: str | None = None
+    questionIndex: int | None = None
+    question_index: int | None = None
+    version: int | None = None
+    timeSpentSeconds: float | None = None
+    clientTimestamp: str | None = None
+
+
+class AssessmentRecoveryRequest(Base):
+    action: Literal["RESTART", "RESUME", "restart", "resume"]
+    reason: Annotated[str, Field(min_length=3, max_length=500)]
+
+
+class QuizFeedbackCreate(Base):
+    attempt_id: str
+    overall_rating: Annotated[int, Field(ge=1, le=5)]
+    difficulty: Literal["Easy", "Moderate", "Difficult"]
+    question_quality_rating: Annotated[int, Field(ge=1, le=5)]
+    time_management: Literal["Sufficient", "Insufficient"]
+    written_feedback: Annotated[str | None, Field(default=None, max_length=2000)]
 
 
 class TrainerQuizCreateRequest(Base):

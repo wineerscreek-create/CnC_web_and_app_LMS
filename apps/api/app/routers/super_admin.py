@@ -708,6 +708,7 @@ async def super_admin_list_users(
     college_id: str | None = Query(None),
     search: str | None = Query(None),
     status: str | None = Query(None),
+    accountAccessStatus: str | None = Query(None),
     affiliation_type: str | None = Query(None),
     page: int = Query(1, ge=1),
     pageSize: int = Query(20, ge=1, le=100),
@@ -737,6 +738,10 @@ async def super_admin_list_users(
                 params.append(status.upper())
                 conds.append(f"u.status::text = ${len(params)}")
 
+            if accountAccessStatus and accountAccessStatus.upper() != "ALL":
+                params.append(accountAccessStatus.upper())
+                conds.append(f"COALESCE(u.account_access_status, 'ACTIVE') = ${len(params)}")
+
             if affiliation_type and affiliation_type.upper() != "ALL":
                 params.append(affiliation_type.upper())
                 conds.append(f"COALESCE(u.affiliation_type, 'INSTITUTION') = ${len(params)}")
@@ -744,7 +749,12 @@ async def super_admin_list_users(
             if search:
                 s = f"%{search.strip()}%"
                 params.append(s)
-                conds.append(f"(u.name ILIKE ${len(params)} OR u.email ILIKE ${len(params)} OR COALESCE(u.phone, '') ILIKE ${len(params)} OR COALESCE(u.employee_id, '') ILIKE ${len(params)})")
+                conds.append(
+                    f"(u.name ILIKE ${len(params)} OR u.email ILIKE ${len(params)} "
+                    f"OR COALESCE(u.phone, '') ILIKE ${len(params)} "
+                    f"OR COALESCE(u.employee_id, '') ILIKE ${len(params)} "
+                    f"OR EXISTS (SELECT 1 FROM student_profiles sp_s WHERE sp_s.user_id = u.id AND sp_s.roll_number ILIKE ${len(params)}))"
+                )
 
             where_clause = " AND ".join(conds)
             total = await conn.fetchval(f"SELECT COUNT(*) FROM users u WHERE {where_clause}", *params) or 0
@@ -757,11 +767,25 @@ async def super_admin_list_users(
                     u.qualification as user_qualification, u.specialization as user_specialization,
                     u.institution_id, i.name as college_name,
                     u.department_id, d.name as department_name,
+                    u.account_access_status, u.activation_source, u.deactivation_reason,
+                    u.manual_override_locked, u.access_updated_at,
+                    sp_info.roll_number,
+                    enr_info.payment_status as enrollment_payment_status,
                     tp.title as trainer_title, tp.specializations, tp.qualification as trainer_qual
                 FROM users u
                 LEFT JOIN institutions i ON u.institution_id = i.id
                 LEFT JOIN departments d ON u.department_id = d.id
                 LEFT JOIN trainer_profiles tp ON u.id = tp.user_id
+                LEFT JOIN LATERAL (
+                    SELECT sp.roll_number FROM student_profiles sp WHERE sp.user_id = u.id LIMIT 1
+                ) sp_info ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT e.payment_status::text as payment_status
+                    FROM enrollments e
+                    WHERE e.participant_user_id = u.id
+                    ORDER BY e.updated_at DESC
+                    LIMIT 1
+                ) enr_info ON TRUE
                 WHERE {where_clause}
                 ORDER BY u.created_at DESC
                 LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}
@@ -775,7 +799,8 @@ async def super_admin_list_users(
                     "email": r["email"] or "",
                     "mobile": r["phone"] or "",
                     "phone": r["phone"] or "",
-                    "employeeId": r["employee_id"] or str(r["id"])[:8],
+                    "rollNumber": r["roll_number"],
+                    "employeeId": r["roll_number"] or r["employee_id"] or str(r["id"])[:8],
                     "role": r["role"],
                     "collegeId": str(r["institution_id"]) if r["institution_id"] else None,
                     "institutionId": str(r["institution_id"]) if r["institution_id"] else None,
@@ -788,6 +813,12 @@ async def super_admin_list_users(
                     "affiliationType": r["affiliation_type"] or "INSTITUTION",
                     "status": (r["status"] or "ACTIVE").lower(),
                     "accountStatus": (r["status"] or "ACTIVE").lower(),
+                    "accountAccessStatus": (r["account_access_status"] or "ACTIVE").upper(),
+                    "paymentStatus": (r["enrollment_payment_status"] or ("PAID" if (r["account_access_status"] or "ACTIVE").upper() == "ACTIVE" else "UNPAID")),
+                    "activationSource": r["activation_source"] or "SYSTEM",
+                    "deactivationReason": r["deactivation_reason"],
+                    "manualOverrideLocked": bool(r["manual_override_locked"]),
+                    "accessUpdatedAt": r["access_updated_at"].isoformat() if r["access_updated_at"] else None,
                     "permissions": [],
                     "mustChangePassword": bool(r["must_change_password"]),
                     "activationToken": None,
@@ -1275,17 +1306,60 @@ async def super_admin_reset_user_password(user_id: str, payload: dict[str, Any] 
 
 
 @router.post("/users/{user_id}/activate")
-async def super_admin_activate_user(user_id: str, ctx: ScopeContext = SuperAdminCtx) -> dict[str, Any]:
+async def super_admin_activate_user(
+    user_id: str,
+    payload: dict[str, Any] = {},
+    ctx: ScopeContext = SuperAdminCtx,
+) -> dict[str, Any]:
     now = _now()
+    reason = str((payload or {}).get("reason") or "SUPERADMIN_ACTIVATED").strip()
     if settings.USE_POSTGRES:
         u_uuid = UUID(str(user_id))
+        actor_uuid = UUID(str(ctx.user_id))
         async with get_pg_connection() as conn:
-            res = await conn.execute(
-                "UPDATE users SET status = 'ACTIVE'::record_status_enum, updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
-                u_uuid
-            )
-            if res == "UPDATE 0":
-                raise NotFound("User not found.")
+            async with conn.transaction():
+                prev = await conn.fetchrow(
+                    "SELECT account_access_status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+                    u_uuid,
+                )
+                if not prev:
+                    raise NotFound("User not found.")
+                await conn.execute(
+                    """
+                    UPDATE users
+                    SET status = 'ACTIVE'::record_status_enum,
+                        account_access_status = 'ACTIVE',
+                        activation_source = 'SUPERADMIN_MANUAL',
+                        deactivation_reason = $2,
+                        manual_override_locked = TRUE,
+                        access_updated_by = $3,
+                        access_updated_at = NOW(),
+                        updated_at = NOW()
+                    WHERE id = $1 AND deleted_at IS NULL
+                    """,
+                    u_uuid, reason, actor_uuid,
+                )
+                await conn.execute(
+                    """
+                    UPDATE enrollments
+                    SET access_status = 'ACTIVE'::access_status_enum,
+                        activation_source = 'SUPERADMIN_MANUAL',
+                        manual_activation_reason = $2,
+                        activated_by = $3,
+                        activated_at = NOW(),
+                        updated_at = NOW()
+                    WHERE participant_user_id = $1
+                    """,
+                    u_uuid, reason, actor_uuid,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO account_access_audit_logs
+                        (user_id, previous_access_status, new_access_status, activation_source, reason, performed_by)
+                    VALUES ($1, $2, 'ACTIVE', 'SUPERADMIN_MANUAL', $3, $4)
+                    """,
+                    u_uuid, prev["account_access_status"], reason, actor_uuid,
+                )
     else:
         uid = ObjectId(user_id)
         res = await get_db().users.update_one(
@@ -1295,7 +1369,7 @@ async def super_admin_activate_user(user_id: str, ctx: ScopeContext = SuperAdmin
         if res.matched_count == 0:
             raise NotFound("User not found.")
 
-    await write_audit(ctx, action="activate_user", entity_type="users", entity_id=str(user_id), detail=f"Activated user {user_id}")
+    await write_audit(ctx, action="activate_user", entity_type="users", entity_id=str(user_id), detail=f"Activated user {user_id} ({reason})")
     return {"success": True, "message": "User account activated successfully."}
 
 
@@ -1304,13 +1378,38 @@ async def super_admin_suspend_user(user_id: str, ctx: ScopeContext = SuperAdminC
     now = _now()
     if settings.USE_POSTGRES:
         u_uuid = UUID(str(user_id))
+        actor_uuid = UUID(str(ctx.user_id))
         async with get_pg_connection() as conn:
-            res = await conn.execute(
-                "UPDATE users SET status = 'SUSPENDED'::record_status_enum, updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
-                u_uuid
-            )
-            if res == "UPDATE 0":
-                raise NotFound("User not found.")
+            async with conn.transaction():
+                prev = await conn.fetchrow(
+                    "SELECT account_access_status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+                    u_uuid,
+                )
+                if not prev:
+                    raise NotFound("User not found.")
+                await conn.execute(
+                    """
+                    UPDATE users
+                    SET status = 'SUSPENDED'::record_status_enum,
+                        account_access_status = 'FROZEN',
+                        activation_source = 'SUPERADMIN_MANUAL',
+                        deactivation_reason = 'ADMINISTRATIVE_HOLD',
+                        manual_override_locked = TRUE,
+                        access_updated_by = $2,
+                        access_updated_at = NOW(),
+                        updated_at = NOW()
+                    WHERE id = $1 AND deleted_at IS NULL
+                    """,
+                    u_uuid, actor_uuid,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO account_access_audit_logs
+                        (user_id, previous_access_status, new_access_status, activation_source, reason, performed_by)
+                    VALUES ($1, $2, 'FROZEN', 'SUPERADMIN_MANUAL', 'ADMINISTRATIVE_HOLD', $3)
+                    """,
+                    u_uuid, prev["account_access_status"], actor_uuid,
+                )
     else:
         uid = ObjectId(user_id)
         res = await get_db().users.update_one(
@@ -1325,17 +1424,59 @@ async def super_admin_suspend_user(user_id: str, ctx: ScopeContext = SuperAdminC
 
 
 @router.post("/users/{user_id}/deactivate")
-async def super_admin_deactivate_user(user_id: str, ctx: ScopeContext = SuperAdminCtx) -> dict[str, Any]:
+async def super_admin_deactivate_user(
+    user_id: str,
+    payload: dict[str, Any] = {},
+    ctx: ScopeContext = SuperAdminCtx,
+) -> dict[str, Any]:
     now = _now()
+    reason = str((payload or {}).get("reason") or "SUPERADMIN_DEACTIVATED").strip()
     if settings.USE_POSTGRES:
         u_uuid = UUID(str(user_id))
+        actor_uuid = UUID(str(ctx.user_id))
         async with get_pg_connection() as conn:
-            res = await conn.execute(
-                "UPDATE users SET status = 'INACTIVE'::record_status_enum, updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
-                u_uuid
-            )
-            if res == "UPDATE 0":
-                raise NotFound("User not found.")
+            async with conn.transaction():
+                prev = await conn.fetchrow(
+                    "SELECT account_access_status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+                    u_uuid,
+                )
+                if not prev:
+                    raise NotFound("User not found.")
+                await conn.execute(
+                    """
+                    UPDATE users
+                    SET status = 'INACTIVE'::record_status_enum,
+                        account_access_status = 'FROZEN',
+                        activation_source = 'SUPERADMIN_MANUAL',
+                        deactivation_reason = $2,
+                        manual_override_locked = TRUE,
+                        access_updated_by = $3,
+                        access_updated_at = NOW(),
+                        updated_at = NOW()
+                    WHERE id = $1 AND deleted_at IS NULL
+                    """,
+                    u_uuid, reason, actor_uuid,
+                )
+                await conn.execute(
+                    """
+                    UPDATE enrollments
+                    SET access_status = 'INACTIVE'::access_status_enum,
+                        activation_source = 'SUPERADMIN_MANUAL',
+                        deactivation_reason = $2,
+                        deactivated_at = NOW(),
+                        updated_at = NOW()
+                    WHERE participant_user_id = $1
+                    """,
+                    u_uuid, reason,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO account_access_audit_logs
+                        (user_id, previous_access_status, new_access_status, activation_source, reason, performed_by)
+                    VALUES ($1, $2, 'FROZEN', 'SUPERADMIN_MANUAL', $3, $4)
+                    """,
+                    u_uuid, prev["account_access_status"], reason, actor_uuid,
+                )
     else:
         uid = ObjectId(user_id)
         res = await get_db().users.update_one(
@@ -1345,8 +1486,60 @@ async def super_admin_deactivate_user(user_id: str, ctx: ScopeContext = SuperAdm
         if res.matched_count == 0:
             raise NotFound("User not found.")
 
-    await write_audit(ctx, action="deactivate_user", entity_type="users", entity_id=str(user_id), detail=f"Deactivated user {user_id}")
-    return {"success": True, "message": "User account deactivated successfully."}
+    await write_audit(ctx, action="deactivate_user", entity_type="users", entity_id=str(user_id), detail=f"Deactivated user {user_id} ({reason})")
+    return {"success": True, "message": "User account deactivated and frozen successfully."}
+
+
+@router.post("/users/{user_id}/freeze")
+async def super_admin_freeze_user(
+    user_id: str,
+    payload: dict[str, Any] = {},
+    ctx: ScopeContext = SuperAdminCtx,
+) -> dict[str, Any]:
+    return await super_admin_deactivate_user(user_id, payload=payload or {"reason": "ADMINISTRATIVE_HOLD"}, ctx=ctx)
+
+
+@router.get("/users/{user_id}/access-history")
+async def super_admin_user_access_history(
+    user_id: str,
+    ctx: ScopeContext = SuperAdminCtx,
+) -> dict[str, Any]:
+    if not settings.USE_POSTGRES:
+        return {"success": True, "items": []}
+    u_uuid = UUID(str(user_id))
+    async with get_pg_connection() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT l.id, l.previous_access_status, l.new_access_status,
+                   l.previous_payment_status, l.new_payment_status,
+                   l.activation_source, l.reason, l.created_at,
+                   a.name AS performed_by_name, a.email AS performed_by_email
+            FROM account_access_audit_logs l
+            LEFT JOIN users a ON a.id = l.performed_by
+            WHERE l.user_id = $1
+            ORDER BY l.created_at DESC
+            LIMIT 50
+            """,
+            u_uuid,
+        )
+    return {
+        "success": True,
+        "items": [
+            {
+                "id": str(r["id"]),
+                "previousAccessStatus": r["previous_access_status"],
+                "newAccessStatus": r["new_access_status"],
+                "previousPaymentStatus": r["previous_payment_status"],
+                "newPaymentStatus": r["new_payment_status"],
+                "activationSource": r["activation_source"],
+                "reason": r["reason"],
+                "performedByName": r["performed_by_name"],
+                "performedByEmail": r["performed_by_email"],
+                "createdAt": r["created_at"].isoformat() if r["created_at"] else None,
+            }
+            for r in rows
+        ],
+    }
 
 
 # --------------------------------------------------------------------------- Staff Management & Course Invitations
@@ -3996,5 +4189,95 @@ async def super_admin_list_export_reports(
     response = page_result.to_response()
     response["items"] = rows
     return {"success": True, **response}
+
+
+@router.get("/eedi/overview")
+async def super_admin_eedi_overview(
+    institutionId: str | None = Query(None),
+    batchId: str | None = Query(None),
+    semester: int | None = Query(None),
+    evaluationStatus: str | None = Query(None),
+    search: str | None = Query(None),
+    dateFrom: str | None = Query(None),
+    dateTo: str | None = Query(None),
+    page: int = Query(1, ge=1),
+    pageSize: int = Query(20, ge=1, le=100),
+    ctx: ScopeContext = SuperAdminCtx,
+) -> dict[str, Any]:
+    from app.services.eedi_dashboard_service import get_eedi_dashboard_overview
+
+    data = await get_eedi_dashboard_overview(
+        ctx,
+        institution_id=institutionId,
+        batch_id=batchId,
+        semester=semester,
+        evaluation_status=evaluationStatus,
+        search=search,
+        date_from=dateFrom,
+        date_to=dateTo,
+        page=page,
+        page_size=pageSize,
+    )
+    return {"success": True, "data": data}
+
+
+@router.get("/eedi/students/{student_id}")
+async def super_admin_eedi_student_detail(
+    student_id: str,
+    ctx: ScopeContext = SuperAdminCtx,
+) -> dict[str, Any]:
+    from app.services.eedi_dashboard_service import get_eedi_student_detail
+
+    data = await get_eedi_student_detail(ctx, student_id)
+    return {"success": True, "data": data}
+
+
+@router.get("/eedi/export/excel")
+async def super_admin_export_eedi_excel(
+    institutionId: str | None = Query(None),
+    batchId: str | None = Query(None),
+    semester: int | None = Query(None),
+    evaluationStatus: str | None = Query(None),
+    search: str | None = Query(None),
+    ctx: ScopeContext = SuperAdminCtx,
+) -> Response:
+    from app.services.eedi_export_service import generate_batch_or_institution_excel, safe_filename
+
+    xlsx_bytes = await generate_batch_or_institution_excel(
+        ctx, institution_id=institutionId, batch_id=batchId, semester=semester, evaluation_status=evaluationStatus, search=search
+    )
+    fname = safe_filename(f"super_admin_eedi_report_{institutionId or 'all'}") + ".xlsx"
+    await write_audit(ctx, action="export_eedi_excel", entity_type="eedi_evaluations", entity_id=str(institutionId or "all"), detail="Super Admin exported EEDI Excel")
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@router.get("/eedi/students/{student_id}/export/pdf")
+async def super_admin_export_student_eedi_pdf(student_id: str, ctx: ScopeContext = SuperAdminCtx) -> Response:
+    from app.services.eedi_export_service import build_official_student_report_data, render_student_pdf_bytes, safe_filename
+
+    data = await build_official_student_report_data(ctx, UUID(str(student_id)))
+    pdf_bytes = render_student_pdf_bytes(data)
+    fname = safe_filename(f"eedi_report_{data['student']['rollNumber']}") + ".pdf"
+    await write_audit(ctx, action="export_eedi_pdf", entity_type="eedi_evaluations", entity_id=str(student_id), detail="Super Admin exported student EEDI PDF")
+    return Response(content=pdf_bytes, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+
+@router.get("/eedi/students/{student_id}/export/excel")
+async def super_admin_export_student_eedi_excel(student_id: str, ctx: ScopeContext = SuperAdminCtx) -> Response:
+    from app.services.eedi_export_service import build_official_student_report_data, render_student_excel_bytes, safe_filename
+
+    data = await build_official_student_report_data(ctx, UUID(str(student_id)))
+    xlsx_bytes = render_student_excel_bytes(data)
+    fname = safe_filename(f"eedi_report_{data['student']['rollNumber']}") + ".xlsx"
+    await write_audit(ctx, action="export_eedi_excel", entity_type="eedi_evaluations", entity_id=str(student_id), detail="Super Admin exported student EEDI Excel")
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
 
 

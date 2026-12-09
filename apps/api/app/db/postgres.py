@@ -8,14 +8,39 @@ from __future__ import annotations
 import json
 from contextlib import asynccontextmanager
 from typing import Any, AsyncGenerator
+from urllib.parse import parse_qs, urlparse
 import asyncpg
 
-from app.core.config import settings
+from app.core.config import normalize_postgres_url, settings
 from app.core.logging import get_logger
 
 log = get_logger("app.postgres")
 
 _pool: asyncpg.Pool | None = None
+
+
+def describe_pg_url(dsn: str | None) -> dict[str, Any]:
+    """Return safe, redacted PostgreSQL connection metadata (never includes password or full DSN)."""
+    normalized = normalize_postgres_url(dsn) or ""
+    p = urlparse(normalized)
+    qs = parse_qs(p.query or "")
+    return {
+        "host": p.hostname,
+        "port": p.port or 5432,
+        "database": (p.path or "").lstrip("/") or None,
+        "sslmode": qs.get("sslmode", [None])[0],
+    }
+
+
+def _pg_connect_kwargs(dsn: str | None) -> tuple[str, dict[str, Any]]:
+    """Normalize DSN and attach SSL when connecting to Render external PostgreSQL hosts."""
+    normalized = normalize_postgres_url(dsn) or ""
+    meta = describe_pg_url(normalized)
+    kwargs: dict[str, Any] = {}
+    host = (meta["host"] or "").lower()
+    if not meta["sslmode"] and host.endswith(".render.com"):
+        kwargs["ssl"] = "require"
+    return normalized, kwargs
 
 
 async def _init_connection(conn: asyncpg.Connection) -> None:
@@ -49,21 +74,26 @@ async def connect_to_postgres() -> asyncpg.Pool:
             pass
         _pool = None
 
-    log.info("postgres_connecting", extra={"url": settings.DATABASE_URL.split("@")[-1]})
+    dsn, extra_kwargs = _pg_connect_kwargs(settings.DATABASE_URL)
+    meta = describe_pg_url(dsn)
+    log.info("postgres_connecting", extra={"config_source": "DATABASE_URL", **meta})
     try:
         _pool = await asyncpg.create_pool(
-            dsn=settings.DATABASE_URL,
+            dsn=dsn,
             min_size=settings.PG_POOL_MIN_SIZE,
             max_size=settings.PG_POOL_MAX_SIZE,
             init=_init_connection,
             timeout=10.0,
             command_timeout=30.0,
+            **extra_kwargs,
         )
-        log.info("postgres_connected", extra={"database": "cnc"})
+        log.info("postgres_connected", extra={"config_source": "DATABASE_URL", **meta})
         return _pool
     except Exception as exc:
-        log.error("postgres_connection_failed", extra={"error": str(exc)})
-        raise RuntimeError(f"Cannot connect to PostgreSQL at {settings.DATABASE_URL}: {exc}") from exc
+        log.error("postgres_connection_failed", extra={"config_source": "DATABASE_URL", **meta, "error": str(exc)})
+        raise RuntimeError(
+            f"Cannot connect to PostgreSQL host={meta['host']} port={meta['port']} database={meta['database']}: {exc}"
+        ) from exc
 
 
 async def get_or_create_pg_pool() -> asyncpg.Pool:
@@ -81,13 +111,15 @@ async def get_or_create_pg_pool() -> asyncpg.Pool:
             pass
         _pool = None
 
+    dsn, extra_kwargs = _pg_connect_kwargs(settings.DATABASE_URL)
     _pool = await asyncpg.create_pool(
-        dsn=settings.DATABASE_URL,
+        dsn=dsn,
         min_size=settings.PG_POOL_MIN_SIZE,
         max_size=settings.PG_POOL_MAX_SIZE,
         init=_init_connection,
         timeout=10.0,
         command_timeout=30.0,
+        **extra_kwargs,
     )
     return _pool
 
@@ -222,13 +254,19 @@ async def run_migrations() -> list[str]:
 
     use_dedicated = bool(settings.MIGRATION_DATABASE_URL and settings.MIGRATION_DATABASE_URL != settings.DATABASE_URL)
     if use_dedicated:
+        mig_dsn, mig_kwargs = _pg_connect_kwargs(settings.MIGRATION_DATABASE_URL)
+        mig_meta = describe_pg_url(mig_dsn)
+        log.info("migration_connecting", extra={"config_source": "MIGRATION_DATABASE_URL", **mig_meta})
         migration_conn = await asyncpg.connect(
-            dsn=settings.MIGRATION_DATABASE_URL,
+            dsn=mig_dsn,
             timeout=15.0,
             command_timeout=60.0,
+            **mig_kwargs,
         )
         conn = migration_conn
     else:
+        rt_meta = describe_pg_url(settings.DATABASE_URL)
+        log.info("migration_connecting", extra={"config_source": "DATABASE_URL", **rt_meta})
         pool = await get_or_create_pg_pool()
         conn = await pool.acquire()
 

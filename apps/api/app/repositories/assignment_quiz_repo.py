@@ -5,9 +5,11 @@ Ensures participant and trainer assessments/assignments are completely native to
 from __future__ import annotations
 
 import json
+import random
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from app.authz.context import ScopeContext
 from app.authz.roles import Role
@@ -148,12 +150,72 @@ def _safe_uuid(val: Any) -> uuid.UUID | None:
         return None
 
 
-def as_utc(val: Any) -> datetime:
+def _get_tz(tz_name: str = "Asia/Kolkata"):
+    try:
+        return ZoneInfo(tz_name)
+    except Exception:
+        if tz_name == "Asia/Kolkata":
+            return timezone(timedelta(hours=5, minutes=30))
+        return timezone.utc
+
+
+def as_utc(val: Any, *, end_of_day_if_date_only: bool = False, tz_name: str = "Asia/Kolkata") -> datetime:
     if isinstance(val, datetime):
         if val.tzinfo is None:
             return val.replace(tzinfo=timezone.utc)
         return val.astimezone(timezone.utc)
+    if isinstance(val, str) and val.strip():
+        s = val.strip()
+        # Date-only string YYYY-MM-DD: interpret in configured institution timezone
+        if len(s) == 10 and s[4] == "-" and s[7] == "-":
+            tz = _get_tz(tz_name)
+            dt = datetime.fromisoformat(s)
+            if end_of_day_if_date_only:
+                dt = dt.replace(hour=23, minute=59, second=59, microsecond=0, tzinfo=tz)
+            else:
+                dt = dt.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=tz)
+            return dt.astimezone(timezone.utc)
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=_get_tz(tz_name)).astimezone(timezone.utc)
+        return dt.astimezone(timezone.utc)
     return datetime.now(timezone.utc)
+
+
+def compute_quiz_lifecycle(
+    status: str | None,
+    opens_at: Any,
+    closes_at: Any,
+    manually_ended: bool = False,
+    now_utc: datetime | None = None,
+) -> tuple[str, str]:
+    """Returns (lifecycle_status, publication_status) without conflating inactive/scheduled/expired/completed.
+
+    lifecycle_status: DRAFT | SCHEDULED | LIVE | COMPLETED | EXPIRED | CANCELLED
+    publication_status: ACTIVE | INACTIVE
+    """
+    now = now_utc or datetime.now(timezone.utc)
+    raw = (status or "active").strip().lower()
+
+    if raw == "cancelled":
+        return "CANCELLED", "INACTIVE"
+    if raw == "draft":
+        return "DRAFT", "INACTIVE"
+    if raw == "completed" or manually_ended:
+        return "COMPLETED", "ACTIVE"
+
+    pub_status = "ACTIVE" if raw == "active" else "INACTIVE"
+    if pub_status == "INACTIVE":
+        # An inactive quiz is never automatically labelled EXPIRED
+        if opens_at and as_utc(opens_at) > now:
+            return "SCHEDULED", "INACTIVE"
+        return "DRAFT", "INACTIVE"
+
+    if opens_at and as_utc(opens_at) > now:
+        return "SCHEDULED", "ACTIVE"
+    if closes_at and as_utc(closes_at, end_of_day_if_date_only=True) < now:
+        return "EXPIRED", "ACTIVE"
+    return "LIVE", "ACTIVE"
 
 
 def _parse_json_list(val: Any) -> list[Any]:
@@ -346,10 +408,12 @@ class QuizRepository:
                 """
                 SELECT q.id, q.title, q.kind, q.duration_minutes, q.max_score,
                        q.opens_at, q.closes_at, q.questions, q.settings, q.quiz_code,
-                       qa.score as my_score, qa.completed_at, qa.passed, qa.percentage
+                       qa.id as attempt_id, qa.score as my_score, qa.completed_at, qa.passed,
+                       qa.percentage, qa.status as attempt_status, qa.candidate_status, qa.is_recovered
                 FROM quizzes q
                 LEFT JOIN quiz_attempts qa ON qa.quiz_id = q.id AND qa.student_user_id = $1
                 WHERE q.status = 'active'
+                  AND q.deleted_at IS NULL
                   AND (
                     -- Explicitly assigned to the student's batch via quiz_batch_assignments
                     EXISTS (
@@ -372,13 +436,19 @@ class QuizRepository:
         for r in rows:
             opens = r["opens_at"]
             closes = r["closes_at"]
-            state = "available"
-            if r["my_score"] is not None or r["completed_at"]:
+            is_done = bool(r["completed_at"] or r["attempt_status"] == "completed" or (r["candidate_status"] in ("COMPLETED", "SUBMITTED", "OFFLINE_SUBMITTED", "AUTO_SUBMITTED", "ABANDONED") and not r["is_recovered"]))
+            can_resume = bool(r["attempt_id"] and not is_done and (r["attempt_status"] == "in_progress" or r["candidate_status"] in ("IN_PROGRESS", "DISCONNECTED") or r["is_recovered"]))
+
+            if is_done:
                 state = "completed"
+            elif can_resume:
+                state = "in_progress"
             elif opens and opens > now:
                 state = "upcoming"
             elif closes and closes < now:
                 state = "closed"
+            else:
+                state = "available"
 
             questions = _parse_json_list(r["questions"])
             items.append({
@@ -390,6 +460,9 @@ class QuizRepository:
                 "opensAt": opens.isoformat() if opens else None,
                 "closesAt": closes.isoformat() if closes else None,
                 "state": state,
+                "canResume": can_resume,
+                "attemptId": str(r["attempt_id"]) if r["attempt_id"] else None,
+                "candidateStatus": r["candidate_status"],
                 "myScore": int(r["my_score"]) if r["my_score"] is not None else None,
                 "maxScore": int(r["max_score"] or 100),
                 "passed": r["passed"],
@@ -407,8 +480,13 @@ class QuizRepository:
         async with get_pg_connection() as conn:
             # Verify student profile and batch
             b_row = await conn.fetchrow(
-                "SELECT batch_id, institution_id FROM student_profiles WHERE user_id = $1",
-                student_user_id
+                """
+                SELECT sp.batch_id, COALESCE(sp.institution_id, u.institution_id) AS institution_id
+                FROM users u
+                LEFT JOIN student_profiles sp ON sp.user_id = u.id
+                WHERE u.id = $1
+                """,
+                student_user_id,
             )
             student_batch_id = b_row["batch_id"] if b_row else None
             student_inst_id = b_row["institution_id"] if b_row else None
@@ -444,7 +522,10 @@ class QuizRepository:
             else:
                 is_authorized = bool(
                     quiz["batch_id"] == student_batch_id or
-                    (quiz["batch_id"] is None and (quiz["institution_id"] == student_inst_id or quiz["institution_id"] is None))
+                    (quiz["batch_id"] is None and (
+                        quiz["institution_id"] == student_inst_id or
+                        quiz["institution_id"] is None
+                    ))
                 )
 
             if not is_authorized:
@@ -452,12 +533,16 @@ class QuizRepository:
 
             attempt = await conn.fetchrow(
                 """
-                SELECT qa.score, qa.possible, qa.completed_at, qa.passed, qa.percentage,
+                SELECT qa.id, qa.score, qa.possible, qa.completed_at, qa.passed, qa.percentage,
                        qa.performance_category, qa.motivational_message, qa.correct_count,
-                       qa.incorrect_count, qa.unattempted_count, u.name as student_name
+                       qa.incorrect_count, qa.unattempted_count, qa.status, qa.candidate_status,
+                       qa.is_recovered, qa.question_order, qa.option_order, u.name as student_name
                 FROM quiz_attempts qa
                 LEFT JOIN users u ON u.id = qa.student_user_id
                 WHERE qa.quiz_id = $1 AND qa.student_user_id = $2
+                  AND COALESCE(LOWER(qa.status), '') <> 'superseded'
+                ORDER BY (CASE WHEN qa.status = 'in_progress' THEN 0 ELSE 1 END), qa.created_at DESC
+                LIMIT 1
                 """,
                 q_uuid, student_user_id
             )
@@ -501,6 +586,35 @@ class QuizRepository:
                     "question_type": q.get("question_type") or q.get("questionType") or ("mcq_multiple" if len(q.get("correct", [])) > 1 else "mcq_single"),
                 })
 
+            if attempt:
+                q_order = _parse_json_list(attempt["question_order"]) if attempt["question_order"] else []
+                o_order = _parse_json_dict(attempt["option_order"]) if attempt["option_order"] else {}
+                if (not q_order or not o_order) and attempt["status"] == "in_progress":
+                    async with get_pg_connection() as conn2:
+                        q_order, o_order = await cls._ensure_attempt_shuffle_order(conn2, attempt["id"], q_list, settings_dict)
+                if q_order or o_order:
+                    questions = cls._apply_shuffle_order(questions, q_order, o_order)
+
+        is_done = bool(attempt and (attempt["completed_at"] or attempt["status"] == "completed" or (attempt["candidate_status"] in ("COMPLETED", "SUBMITTED", "OFFLINE_SUBMITTED", "AUTO_SUBMITTED", "ABANDONED") and not attempt["is_recovered"])))
+        can_resume = bool(attempt and not is_done and (attempt["status"] == "in_progress" or attempt["candidate_status"] in ("IN_PROGRESS", "DISCONNECTED") or attempt["is_recovered"]))
+
+        attempt_payload = None
+        if attempt and (is_done or attempt["completed_at"]):
+            attempt_payload = {
+                "attemptId": str(attempt["id"]),
+                "score": attempt["score"],
+                "maxScore": attempt["possible"],
+                "completedAt": attempt["completed_at"].isoformat() if attempt["completed_at"] else None,
+                "passed": attempt["passed"],
+                "percentage": float(attempt["percentage"]) if attempt["percentage"] is not None else None,
+                "performanceCategory": attempt["performance_category"],
+                "motivationalMessage": attempt["motivational_message"],
+                "correctCount": attempt["correct_count"],
+                "incorrectCount": attempt["incorrect_count"],
+                "unattemptedCount": attempt["unattempted_count"],
+                "studentName": attempt["student_name"],
+            }
+
         return {
             "id": str(quiz["id"]),
             "title": quiz["title"],
@@ -517,251 +631,335 @@ class QuizRepository:
             "quizCode": quiz["quiz_code"],
             "settings": settings_dict,
             "questions": questions,
-            "attempt": {
-                "score": attempt["score"],
-                "maxScore": attempt["possible"],
-                "completedAt": attempt["completed_at"].isoformat() if attempt["completed_at"] else None,
-                "passed": attempt["passed"],
-                "percentage": float(attempt["percentage"]) if attempt["percentage"] is not None else None,
-                "performanceCategory": attempt["performance_category"],
-                "motivationalMessage": attempt["motivational_message"],
-                "correctCount": attempt["correct_count"],
-                "incorrectCount": attempt["incorrect_count"],
-                "unattemptedCount": attempt["unattempted_count"],
-                "studentName": attempt["student_name"],
-            } if attempt else None,
+            "canResume": can_resume,
+            "hasStarted": bool(attempt),
+            "attempt": attempt_payload,
         }
 
+    @staticmethod
+    def _resolve_connection_grace_seconds(quiz_row: Any) -> int:
+        """Resolves configurable connection-loss grace period (10–15s, default 15s)."""
+        raw = None
+        if quiz_row is not None:
+            try:
+                raw = quiz_row["connection_grace_seconds"]
+            except Exception:
+                raw = None
+            if raw is None:
+                settings_dict = _parse_json_dict(quiz_row.get("settings") if hasattr(quiz_row, "get") else quiz_row["settings"])
+                raw = settings_dict.get("connection_grace_seconds")
+        try:
+            val = int(raw) if raw is not None else 15
+        except (ValueError, TypeError):
+            val = 15
+        return max(10, min(15, val))
+
     @classmethod
-    async def submit_quiz_attempt(
+    async def _finalize_attempt_in_tx(
         cls,
-        ctx: ScopeContext,
-        quiz_id: str,
-        answers: dict[str, str],
+        conn: Any,
+        *,
+        quiz: Any,
+        existing: Any,
+        q_uuid: uuid.UUID,
+        u_uuid: uuid.UUID,
+        student_batch_id: uuid.UUID | None,
+        student_inst_id: uuid.UUID | None,
+        answers: dict[str, Any] | None = None,
         device_id: str | None = None,
         warnings: list[Any] | None = None,
+        submission_reason: str = "STUDENT_MANUAL_SUBMIT",
+        answer_source: str = "SERVER_PERSISTED",
     ) -> dict[str, Any]:
-        q_uuid = _safe_uuid(quiz_id)
-        u_uuid = _safe_uuid(ctx.user_id)
-        if not q_uuid:
-            raise NotFound("Quiz not found")
-
-        async with get_pg_connection() as conn:
-            # Verify student profile and batch
-            b_row = await conn.fetchrow(
-                "SELECT batch_id, institution_id FROM student_profiles WHERE user_id = $1",
-                u_uuid
-            )
-            student_batch_id = b_row["batch_id"] if b_row else None
-            student_inst_id = b_row["institution_id"] if b_row else None
-
-            quiz = await conn.fetchrow(
-                "SELECT id, title, questions, max_score, allow_retake, closes_at, batch_id, institution_id, settings FROM quizzes WHERE id = $1 AND status = 'active'",
-                q_uuid
-            )
-            if not quiz:
-                raise NotFound("Quiz not found")
-
-            # Check deadline with grace period
-            now_utc = _now()
-            if quiz["closes_at"] and as_utc(quiz["closes_at"]) + timedelta(seconds=60) < now_utc:
-                raise BusinessRuleViolation("This assessment has already closed")
-
-            # Check batch authorization
-            has_assignments = await conn.fetchval(
-                "SELECT COUNT(*) FROM quiz_batch_assignments WHERE quiz_id = $1",
-                q_uuid
-            )
-            is_authorized = False
-            if has_assignments and int(has_assignments) > 0:
-                is_authorized = bool(await conn.fetchval(
-                    "SELECT 1 FROM quiz_batch_assignments WHERE quiz_id = $1 AND batch_id = $2 AND UPPER(status) = 'ACTIVE'",
-                    q_uuid, student_batch_id
-                ))
-            else:
-                is_authorized = bool(
-                    quiz["batch_id"] == student_batch_id or
-                    (quiz["batch_id"] is None and (quiz["institution_id"] == student_inst_id or quiz["institution_id"] is None))
-                )
-
-            if not is_authorized:
-                raise ScopeForbidden("This assessment is not assigned to your batch")
-
-            existing = await conn.fetchrow(
-                "SELECT id, score, status FROM quiz_attempts WHERE quiz_id = $1 AND student_user_id = $2",
-                q_uuid, u_uuid
-            )
-            if existing and existing["status"] == "completed" and not quiz["allow_retake"]:
-                raise Conflict("You have already submitted this assessment")
-
-            q_list = _parse_json_list(quiz["questions"])
-            earned = 0.0
-            total_marks = 0.0
-            correct_count = 0
-            incorrect_count = 0
-            unattempted_count = 0
-
-            # EEDI accumulator: (eedi_term, eedi_index) -> {"earned": float, "possible": float}
-            eedi_acc: dict[tuple[str, int | None], dict[str, float]] = {}
-
-            for q in q_list:
-                m = float(q.get("marks", 1))
-                neg = float(q.get("negative", 0))
-                total_marks += m
-                qid = str(q.get("id"))
-                raw_ans = answers.get(qid)
-                q_type = q.get("question_type") or q.get("questionType") or "mcq_single"
-
-                # Normalize candidate answer
-                chosen_list: list[str] = []
-                if isinstance(raw_ans, list):
-                    chosen_list = [str(c).strip().upper() for c in raw_ans if str(c).strip()]
-                elif isinstance(raw_ans, dict):
-                    chosen_list = [str(c).strip().upper() for c in raw_ans.get("selected", [])]
-                elif raw_ans is not None and str(raw_ans).strip():
-                    chosen_list = [str(raw_ans).strip().upper()]
-
-                # Normalize correct answers
-                correct_raw = q.get("correct_options") or q.get("correct") or q.get("correct_answer") or q.get("correctAnswer")
-                if not correct_raw and isinstance(q.get("options"), list):
-                    correct_raw = [opt.get("id") for opt in q.get("options", []) if opt.get("correct")]
-
-                if isinstance(correct_raw, str):
-                    correct_answers = [correct_raw.strip().upper()]
-                elif isinstance(correct_raw, list):
-                    correct_answers = [str(c).strip().upper() for c in correct_raw if str(c).strip()]
-                else:
-                    correct_answers = []
-
-                is_correct = False
-                has_attempted = False
-
-                if q_type == "numerical":
-                    val = str(raw_ans).strip().lower() if raw_ans is not None else ""
-                    expected = str(q.get("correct_answer") or q.get("correctAnswer") or (correct_answers[0] if correct_answers else "")).strip().lower()
-                    has_attempted = bool(val)
-                    is_correct = bool(val and val == expected)
-                elif q_type == "mcq_multiple":
-                    has_attempted = bool(chosen_list)
-                    is_correct = bool(chosen_list and set(chosen_list) == set(correct_answers))
-                else:
-                    # Single choice
-                    chosen = chosen_list[0] if chosen_list else ""
-                    has_attempted = bool(chosen)
-                    if isinstance(q.get("options"), list):
-                        for opt in q.get("options", []):
-                            opt_id = str(opt.get("id", "")).strip().upper()
-                            if opt_id == chosen and (opt.get("correct") or opt_id in correct_answers):
-                                is_correct = True
-                                break
-                    elif isinstance(q.get("options"), dict):
-                        if chosen in correct_answers:
-                            is_correct = True
-
-                if not has_attempted:
-                    unattempted_count += 1
-                elif is_correct:
-                    correct_count += 1
-                else:
-                    incorrect_count += 1
-
-                q_earned = 0.0
-                if is_correct:
-                    q_earned = m
-                elif has_attempted:
-                    q_earned = neg if neg < 0 else (-abs(neg) if neg > 0 else 0.0)
-                earned += q_earned
-
-                # EEDI metadata tracking (supports both camelCase and snake_case)
-                eedi_term = q.get("eedi_term") or q.get("eediTerm")
-                eedi_idx = q.get("eedi_index") if q.get("eedi_index") is not None else q.get("eediIndex")
-                if eedi_term:
-                    term_key = (str(eedi_term).strip(), int(eedi_idx) if eedi_idx is not None else None)
-                    if term_key not in eedi_acc:
-                        eedi_acc[term_key] = {"earned": 0.0, "possible": 0.0}
-                    eedi_acc[term_key]["possible"] += m
-                    if is_correct:
-                        eedi_acc[term_key]["earned"] += m
-
-            score_val = max(0, min(int(quiz["max_score"] or 100), int(round((earned / max(1.0, total_marks)) * float(quiz["max_score"] or 100)))))
-            pct_score = max(0.0, min(100.0, round((earned / max(1.0, total_marks)) * 100.0, 2)))
-            passed = pct_score >= 60.0
-
-            warnings_json = json.dumps(warnings or [])
-            warning_count = len(warnings or [])
-
-            settings_dict = _parse_json_dict(quiz.get("settings"))
-            perf_ranges = settings_dict.get("performance_classification") or DEFAULT_PERFORMANCE_RANGES
-            mot_messages = settings_dict.get("motivational_feedback") or DEFAULT_MOTIVATIONAL_MESSAGES
-            perf_cat = determine_performance_category(pct_score, perf_ranges)
-            mot_msg = mot_messages.get(normalize_category_key(perf_cat)) or DEFAULT_MOTIVATIONAL_MESSAGES.get(normalize_category_key(perf_cat), "Well done!")
-
+        """Atomically scores and finalizes an attempt inside an active transaction."""
+        now_utc = _now()
+        if existing and existing["status"] == "completed" and not quiz["allow_retake"]:
             u_row = await conn.fetchrow("SELECT name FROM users WHERE id = $1", u_uuid)
-            student_name = u_row["name"] if u_row and u_row["name"] else "Student"
+            existing_answers = _parse_json_dict(existing["answers"]) if existing["answers"] else {}
+            persisted_attempted = len([k for k, v in existing_answers.items() if v not in (None, '', [], {})])
+            return {
+                "attemptId": str(existing["id"]),
+                "score": int(existing["score"]),
+                "maxScore": int(existing["possible"] or quiz["max_score"] or 100),
+                "percentage": float(existing["percentage"]) if existing["percentage"] is not None else 0.0,
+                "passed": bool(existing["passed"]),
+                "performanceCategory": existing["performance_category"] or "GOOD",
+                "motivationalMessage": existing["motivational_message"] or "Well done!",
+                "correctCount": int(existing["correct_count"] or 0),
+                "incorrectCount": int(existing["incorrect_count"] or 0),
+                "unattemptedCount": int(existing["unattempted_count"] or 0),
+                "totalMarks": int(quiz["max_score"] or 100),
+                "obtainedMarks": int(existing["score"]),
+                "studentName": u_row["name"] if u_row and u_row["name"] else "Student",
+                "assessmentName": quiz["title"],
+                "submissionReason": existing["submission_reason"] or "STUDENT_MANUAL_SUBMIT",
+                "candidateStatus": existing["candidate_status"] or "COMPLETED",
+                "attemptedCount": persisted_attempted,
+                "serverConfirmedAnswerCount": persisted_attempted,
+                "completedAt": existing["completed_at"].isoformat() if existing["completed_at"] else now_utc.isoformat(),
+                "idempotent": True,
+            }
 
-            if existing:
-                att_id = existing["id"]
-                await conn.execute(
-                    """
-                    UPDATE quiz_attempts
-                    SET score = $3, possible = $4, answers = $5::jsonb, completed_at = NOW(),
-                        batch_id = $6, institution_id = $7, device_id = $8,
-                        warnings = $9::jsonb, warning_count = $10, status = 'completed',
-                        percentage = $11, passed = $12, performance_category = $13,
-                        motivational_message = $14, correct_count = $15, incorrect_count = $16,
-                        unattempted_count = $17
-                    WHERE id = $1 AND student_user_id = $2
-                    """,
-                    att_id, u_uuid, score_val, int(quiz["max_score"] or 100),
-                    json.dumps(answers), student_batch_id, student_inst_id, device_id,
-                    warnings_json, warning_count, pct_score, passed,
-                    perf_cat, mot_msg, correct_count, incorrect_count, unattempted_count
-                )
+        persisted_answers = {str(k): v for k, v in (_parse_json_dict(existing["answers"]) if existing and existing["answers"] else {}).items()}
+        incoming_answers = {str(k): v for k, v in (answers or {}).items()}
+        effective_answers = {**persisted_answers, **incoming_answers}
+        attempted_count = len([k for k, v in effective_answers.items() if v not in (None, '', [], {})])
+        eff_source = "CLIENT_AND_SERVER" if incoming_answers else answer_source
+
+        q_list = _parse_json_list(quiz["questions"])
+        earned = 0.0
+        total_marks = 0.0
+        correct_count = 0
+        incorrect_count = 0
+        unattempted_count = 0
+        eedi_acc: dict[tuple[str, int | None], dict[str, float]] = {}
+
+        for q in q_list:
+            m = float(q.get("marks", 1))
+            neg = float(q.get("negative", 0))
+            total_marks += m
+            qid = str(q.get("id"))
+            raw_ans = effective_answers.get(qid)
+            q_type = q.get("question_type") or q.get("questionType") or "mcq_single"
+
+            chosen_list: list[str] = []
+            if isinstance(raw_ans, list):
+                chosen_list = [str(c).strip().upper() for c in raw_ans if str(c).strip()]
+            elif isinstance(raw_ans, dict):
+                chosen_list = [str(c).strip().upper() for c in raw_ans.get("selected", [])]
+            elif raw_ans is not None and str(raw_ans).strip():
+                chosen_list = [str(raw_ans).strip().upper()]
+
+            correct_raw = q.get("correct_options") or q.get("correct") or q.get("correct_answer") or q.get("correctAnswer")
+            if not correct_raw and isinstance(q.get("options"), list):
+                correct_raw = [opt.get("id") for opt in q.get("options", []) if opt.get("correct")]
+
+            if isinstance(correct_raw, str):
+                correct_answers = [correct_raw.strip().upper()]
+            elif isinstance(correct_raw, list):
+                correct_answers = [str(c).strip().upper() for c in correct_raw if str(c).strip()]
             else:
-                att_id = uuid.uuid4()
-                await conn.execute(
-                    """
-                    INSERT INTO quiz_attempts (
-                        id, quiz_id, student_user_id, score, possible, answers, created_at, completed_at,
-                        batch_id, institution_id, device_id, warnings, warning_count, status, percentage, passed,
-                        performance_category, motivational_message, correct_count, incorrect_count, unattempted_count
-                    ) VALUES (
-                        $1, $2, $3, $4, $5, $6::jsonb, NOW(), NOW(),
-                        $7, $8, $9, $10::jsonb, $11, 'completed', $12, $13,
-                        $14, $15, $16, $17, $18
-                    )
-                    """,
-                    att_id, q_uuid, u_uuid, score_val, int(quiz["max_score"] or 100),
-                    json.dumps(answers), student_batch_id, student_inst_id, device_id,
-                    warnings_json, warning_count, pct_score, passed,
-                    perf_cat, mot_msg, correct_count, incorrect_count, unattempted_count
-                )
+                correct_answers = []
 
-            # Store EEDI results (TRAINER-ONLY visibility)
-            for (term, idx), scores in eedi_acc.items():
-                p_marks = scores["possible"]
-                e_marks = max(0.0, scores["earned"])
-                term_pct = round((e_marks / max(0.01, p_marks)) * 100, 2)
-                await conn.execute(
-                    """
-                    INSERT INTO quiz_eedi_results (
-                        id, quiz_id, attempt_id, student_user_id, batch_id, institution_id,
-                        eedi_index, eedi_term, earned_marks, possible_marks, score_percentage,
-                        calculation_version, created_at
-                    ) VALUES (
-                        gen_random_uuid(), $1, $2, $3, $4, $5,
-                        $6, $7, $8, $9, $10, 'v1', NOW()
-                    )
-                    ON CONFLICT (attempt_id, eedi_term, eedi_index) DO UPDATE
-                    SET earned_marks = EXCLUDED.earned_marks,
-                        possible_marks = EXCLUDED.possible_marks,
-                        score_percentage = EXCLUDED.score_percentage
-                    """,
-                    q_uuid, att_id, u_uuid, student_batch_id, student_inst_id,
-                    idx, term, e_marks, p_marks, term_pct
-                )
+            is_correct = False
+            has_attempted = False
+            if q_type == "numerical":
+                val = str(raw_ans).strip().lower() if raw_ans is not None else ""
+                expected = str(q.get("correct_answer") or q.get("correctAnswer") or (correct_answers[0] if correct_answers else "")).strip().lower()
+                has_attempted = bool(val)
+                is_correct = bool(val and val == expected)
+            elif q_type == "mcq_multiple":
+                has_attempted = bool(chosen_list)
+                is_correct = bool(chosen_list and set(chosen_list) == set(correct_answers))
+            else:
+                chosen = chosen_list[0] if chosen_list else ""
+                has_attempted = bool(chosen)
+                if isinstance(q.get("options"), list):
+                    for opt in q.get("options", []):
+                        opt_id = str(opt.get("id", "")).strip().upper()
+                        if opt_id == chosen and (opt.get("correct") or opt_id in correct_answers):
+                            is_correct = True
+                            break
+                elif isinstance(q.get("options"), dict):
+                    if chosen in correct_answers:
+                        is_correct = True
 
-        # Student response contains user-facing score and performance feedback (NO EEDI SCORES)
+            if not has_attempted:
+                unattempted_count += 1
+            elif is_correct:
+                correct_count += 1
+            else:
+                incorrect_count += 1
+
+            q_earned = 0.0
+            if is_correct:
+                q_earned = m
+            elif has_attempted:
+                q_earned = neg if neg < 0 else (-abs(neg) if neg > 0 else 0.0)
+            earned += q_earned
+
+            # EEDI metadata tracking (supports eedi_parameters list + eedi_term/eedi_index)
+            eedi_params_raw = q.get("eedi_parameters") or q.get("eediParameters") or []
+            if isinstance(eedi_params_raw, str):
+                eedi_params_list = [p.strip() for p in eedi_params_raw.replace(",", "|").split("|") if p.strip()]
+            elif isinstance(eedi_params_raw, list):
+                eedi_params_list = [str(p).strip() for p in eedi_params_raw if str(p).strip()]
+            else:
+                eedi_params_list = []
+
+            eedi_term = q.get("eedi_term") or q.get("eediTerm")
+            eedi_idx = q.get("eedi_index") if q.get("eedi_index") is not None else q.get("eediIndex")
+            term_keys: list[tuple[str, int | None]] = []
+            if eedi_params_list:
+                for p_code in eedi_params_list:
+                    term_keys.append((p_code, int(eedi_idx) if eedi_idx is not None else None))
+            elif eedi_term:
+                term_keys.append((str(eedi_term).strip(), int(eedi_idx) if eedi_idx is not None else None))
+
+            for term_key in term_keys:
+                if term_key not in eedi_acc:
+                    eedi_acc[term_key] = {"earned": 0.0, "possible": 0.0}
+                eedi_acc[term_key]["possible"] += m
+                if is_correct:
+                    eedi_acc[term_key]["earned"] += m
+
+        score_val = max(0, min(int(quiz["max_score"] or 100), int(round((earned / max(1.0, total_marks)) * float(quiz["max_score"] or 100)))))
+        pct_score = max(0.0, min(100.0, round((earned / max(1.0, total_marks)) * 100.0, 2)))
+        passed = pct_score >= 60.0
+
+        existing_warnings: list[dict[str, Any]] = []
+        if existing and existing["warnings"]:
+            existing_warnings = _parse_json_list(existing["warnings"])
+        client_warnings: list[dict[str, Any]] = []
+        if warnings:
+            if isinstance(warnings, list):
+                client_warnings = warnings
+            elif isinstance(warnings, str):
+                client_warnings = _parse_json_list(warnings)
+        all_warnings = list(existing_warnings)
+        for cw in client_warnings:
+            if cw not in all_warnings:
+                all_warnings.append(cw)
+        warnings_json = json.dumps(all_warnings)
+        warning_count = len(all_warnings)
+
+        settings_dict = _parse_json_dict(quiz.get("settings"))
+        perf_ranges = settings_dict.get("performance_classification") or DEFAULT_PERFORMANCE_RANGES
+        mot_messages = settings_dict.get("motivational_feedback") or DEFAULT_MOTIVATIONAL_MESSAGES
+        perf_cat = determine_performance_category(pct_score, perf_ranges)
+        mot_msg = mot_messages.get(normalize_category_key(perf_cat)) or DEFAULT_MOTIVATIONAL_MESSAGES.get(normalize_category_key(perf_cat), "Well done!")
+
+        u_row = await conn.fetchrow("SELECT name FROM users WHERE id = $1", u_uuid)
+        student_name = u_row["name"] if u_row and u_row["name"] else "Student"
+
+        final_cand_status = "COMPLETED"
+        if submission_reason in (
+            "WARNING_LIMIT_REACHED",
+            "FULLSCREEN_EXIT_TIMEOUT",
+            "TIMER_EXPIRED",
+            "TRAINER_END_ASSESSMENT",
+            "AUTO_SUBMITTED",
+            "AUTO_SUBMITTED_CONNECTION_TIMEOUT",
+            "ABANDONMENT_TIMEOUT",
+        ):
+            final_cand_status = "AUTO_SUBMITTED"
+        elif submission_reason == "ABANDONED":
+            final_cand_status = "ABANDONED"
+
+        if existing and existing["status"] != "completed":
+            att_id = existing["id"]
+            await conn.execute(
+                """
+                UPDATE quiz_attempts
+                SET score = $3, possible = $4, answers = $5::jsonb, completed_at = NOW(),
+                    batch_id = $6, institution_id = $7, device_id = $8,
+                    warnings = $9::jsonb, warning_count = $10, status = 'completed',
+                    percentage = $11, passed = $12, performance_category = $13,
+                    motivational_message = $14, correct_count = $15, incorrect_count = $16,
+                    unattempted_count = $17, submission_reason = $18, candidate_status = $19,
+                    remaining_seconds = 0, last_heartbeat_at = NOW(),
+                    connection_lost_at = NULL, grace_deadline_at = NULL,
+                    abandonment_warning_at = NULL, abandonment_timeout_at = NULL,
+                    answer_source = $20
+                WHERE id = $1 AND student_user_id = $2
+                """,
+                att_id, u_uuid, score_val, int(quiz["max_score"] or 100),
+                json.dumps(effective_answers), student_batch_id, student_inst_id, device_id,
+                warnings_json, warning_count, pct_score, passed,
+                perf_cat, mot_msg, correct_count, incorrect_count, unattempted_count,
+                submission_reason, final_cand_status, eff_source,
+            )
+        else:
+            att_id = uuid.uuid4()
+            await conn.execute(
+                """
+                INSERT INTO quiz_attempts (
+                    id, quiz_id, student_user_id, score, possible, answers, created_at, completed_at,
+                    batch_id, institution_id, device_id, warnings, warning_count, status, percentage, passed,
+                    performance_category, motivational_message, correct_count, incorrect_count, unattempted_count,
+                    submission_reason, candidate_status, remaining_seconds, last_heartbeat_at, answer_source
+                ) VALUES (
+                    $1, $2, $3, $4, $5, $6::jsonb, NOW(), NOW(),
+                    $7, $8, $9, $10::jsonb, $11, 'completed', $12, $13,
+                    $14, $15, $16, $17, $18, $19, $20, 0, NOW(), $21
+                )
+                """,
+                att_id, q_uuid, u_uuid, score_val, int(quiz["max_score"] or 100),
+                json.dumps(effective_answers), student_batch_id, student_inst_id, device_id,
+                warnings_json, warning_count, pct_score, passed,
+                perf_cat, mot_msg, correct_count, incorrect_count, unattempted_count,
+                submission_reason, final_cand_status, eff_source,
+            )
+
+        await conn.execute(
+            """
+            UPDATE quiz_camera_snapshots
+            SET attempt_id = $1
+            WHERE quiz_id = $2 AND student_user_id = $3 AND attempt_id IS NULL
+            """,
+            att_id, q_uuid, u_uuid,
+        )
+
+        try:
+            from app.repositories.assessment_report_repo import AssessmentReportRepository
+            await AssessmentReportRepository.generate_and_persist_report(
+                att_id,
+                conn=conn,
+                allow_refresh_recovered=bool(existing and existing["is_recovered"]),
+            )
+        except Exception as e:
+            import logging
+            logging.getLogger("app").error("assessment_report_generation_failed", extra={"error": str(e), "attempt_id": str(att_id)})
+
+        for (term, idx), scores in eedi_acc.items():
+            p_marks = scores["possible"]
+            e_marks = max(0.0, scores["earned"])
+            term_pct = round((e_marks / max(0.01, p_marks)) * 100, 2)
+            await conn.execute(
+                """
+                INSERT INTO quiz_eedi_results (
+                    id, quiz_id, attempt_id, student_user_id, batch_id, institution_id,
+                    eedi_index, eedi_term, earned_marks, possible_marks, score_percentage,
+                    calculation_version, created_at
+                ) VALUES (
+                    gen_random_uuid(), $1, $2, $3, $4, $5,
+                    $6, $7, $8, $9, $10, 'v1', NOW()
+                )
+                ON CONFLICT (attempt_id, eedi_term, eedi_index) DO UPDATE
+                SET earned_marks = EXCLUDED.earned_marks,
+                    possible_marks = EXCLUDED.possible_marks,
+                    score_percentage = EXCLUDED.score_percentage
+                """,
+                q_uuid, att_id, u_uuid, student_batch_id, student_inst_id,
+                idx, term, e_marks, p_marks, term_pct,
+            )
+
+        if eedi_acc:
+            try:
+                from app.services.eedi_performance_service import EediPerformanceService
+                param_evidence: dict[str, float] = {}
+                for (term, _idx), scores in eedi_acc.items():
+                    if len(str(term)) <= 10 and str(term).isupper() and any(ch.isdigit() for ch in str(term)):
+                        p_marks = scores["possible"]
+                        e_marks = max(0.0, scores["earned"])
+                        pct = (e_marks / max(0.01, p_marks)) * 100.0
+                        param_evidence[str(term)] = round((pct / 100.0) * 5.0, 2)
+                if param_evidence:
+                    await EediPerformanceService.process_sync_event(
+                        idempotency_key=f"quiz_attempt:{att_id}",
+                        source_module="quiz",
+                        source_record_id=str(att_id),
+                        participant_user_id=u_uuid,
+                        semester=3,
+                        parameter_evidence=param_evidence,
+                        score_source="AUTOMATIC",
+                        payload={"quiz_id": str(q_uuid), "percentage": pct_score},
+                        conn=conn,
+                    )
+            except Exception as sync_exc:
+                import logging
+                logging.getLogger("app").warning("quiz_eedi_sync_skipped", extra={"error": str(sync_exc), "attempt_id": str(att_id)})
+
         return {
             "attemptId": str(att_id),
             "score": score_val,
@@ -777,7 +975,122 @@ class QuizRepository:
             "obtainedMarks": score_val,
             "studentName": student_name,
             "assessmentName": quiz["title"],
+            "submissionReason": submission_reason,
+            "candidateStatus": final_cand_status,
+            "attemptedCount": attempted_count,
+            "serverConfirmedAnswerCount": attempted_count,
+            "idempotent": False,
         }
+
+    @classmethod
+    async def submit_quiz_attempt(
+        cls,
+        ctx: ScopeContext,
+        quiz_id: str,
+        answers: dict[str, Any] | None = None,
+        device_id: str | None = None,
+        warnings: list[Any] | None = None,
+        submission_reason: str = "STUDENT_MANUAL_SUBMIT",
+    ) -> dict[str, Any]:
+        q_uuid = _safe_uuid(quiz_id)
+        u_uuid = _safe_uuid(ctx.user_id)
+        if not q_uuid:
+            raise NotFound("Quiz not found")
+
+        async with get_pg_connection() as conn:
+            b_row = await conn.fetchrow(
+                "SELECT batch_id, institution_id FROM student_profiles WHERE user_id = $1",
+                u_uuid
+            )
+            student_batch_id = b_row["batch_id"] if b_row else None
+            student_inst_id = b_row["institution_id"] if b_row else None
+
+            quiz = await conn.fetchrow(
+                "SELECT id, title, questions, max_score, allow_retake, closes_at, batch_id, institution_id, settings FROM quizzes WHERE id = $1 AND status = 'active'",
+                q_uuid
+            )
+            if not quiz:
+                raise NotFound("Quiz not found")
+
+            now_utc = _now()
+            if quiz["closes_at"] and as_utc(quiz["closes_at"]) + timedelta(seconds=60) < now_utc:
+                raise BusinessRuleViolation("This assessment has already closed")
+
+            has_assignments = await conn.fetchval(
+                "SELECT COUNT(*) FROM quiz_batch_assignments WHERE quiz_id = $1",
+                q_uuid
+            )
+            is_authorized = False
+            if has_assignments and int(has_assignments) > 0:
+                is_authorized = bool(await conn.fetchval(
+                    "SELECT 1 FROM quiz_batch_assignments WHERE quiz_id = $1 AND batch_id = $2 AND UPPER(status) = 'ACTIVE'",
+                    q_uuid, student_batch_id
+                ))
+            else:
+                is_authorized = bool(
+                    quiz["batch_id"] == student_batch_id or
+                    (quiz["batch_id"] is None and (
+                        quiz["institution_id"] == student_inst_id or
+                        quiz["institution_id"] is None or
+                        (ctx.college_id and str(quiz["institution_id"]) == str(ctx.college_id))
+                    ))
+                )
+
+            if not is_authorized:
+                raise ScopeForbidden("This assessment is not assigned to your batch")
+
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    f"{q_uuid}:{u_uuid}",
+                )
+                existing = await conn.fetchrow(
+                    """
+                    SELECT id, score, possible, percentage, passed, performance_category,
+                           motivational_message, correct_count, incorrect_count, unattempted_count,
+                           status, candidate_status, answers, question_states, completed_at, submission_reason,
+                           warnings, warning_count, is_recovered
+                    FROM quiz_attempts
+                    WHERE quiz_id = $1 AND student_user_id = $2
+                      AND COALESCE(LOWER(status), '') <> 'superseded'
+                    ORDER BY (CASE WHEN status = 'in_progress' THEN 0 ELSE 1 END), created_at DESC
+                    LIMIT 1
+                    FOR UPDATE
+                    """,
+                    q_uuid, u_uuid
+                )
+                result = await cls._finalize_attempt_in_tx(
+                    conn,
+                    quiz=quiz,
+                    existing=existing,
+                    q_uuid=q_uuid,
+                    u_uuid=u_uuid,
+                    student_batch_id=student_batch_id,
+                    student_inst_id=student_inst_id,
+                    answers=answers,
+                    device_id=device_id,
+                    warnings=warnings,
+                    submission_reason=submission_reason,
+                    answer_source="SERVER_PERSISTED",
+                )
+
+        if result.get("idempotent"):
+            return result
+
+        try:
+            from app.websocket.assessment_ws import assessment_hub
+            await assessment_hub.handle_submit(str(quiz_id), str(ctx.user_id), {
+                "score": result["score"],
+                "passed": result["passed"],
+                "percentage": result["percentage"],
+                "submission_reason": result["submissionReason"],
+                "candidate_status": result["candidateStatus"],
+            })
+        except Exception:
+            pass
+
+        result.pop("idempotent", None)
+        return result
 
     @classmethod
     async def record_student_warning(
@@ -807,58 +1120,127 @@ class QuizRepository:
                     settings_dict = {}
             max_warnings = int(settings_dict.get("max_warnings", 3))
 
-            existing = await conn.fetchrow(
-                "SELECT id, warnings, warning_count FROM quiz_attempts WHERE quiz_id = $1 AND student_user_id = $2",
-                q_uuid, u_uuid,
-            )
-
-            current_warnings: list[dict[str, Any]] = []
-            if existing and existing["warnings"]:
-                current_warnings = _parse_json_list(existing["warnings"])
-
-            current_warnings.append({
-                "type": str(warning_type)[:50],
-                "detail": str(detail or "")[:300],
-                "timestamp": _now().isoformat(),
-            })
-            new_count = len(current_warnings)
-            auto_submit = new_count >= max_warnings
-
-            if existing:
+            async with conn.transaction():
                 await conn.execute(
-                    """
-                    UPDATE quiz_attempts
-                    SET warnings = $1::jsonb, warning_count = $2
-                    WHERE id = $3
-                    """,
-                    json.dumps(current_warnings), new_count, existing["id"]
+                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    f"{q_uuid}:{u_uuid}",
                 )
-            else:
-                b_row = await conn.fetchrow(
-                    "SELECT batch_id, institution_id FROM student_profiles WHERE user_id = $1",
-                    u_uuid
-                )
-                await conn.execute(
+                existing = await conn.fetchrow(
                     """
-                    INSERT INTO quiz_attempts (
-                        id, quiz_id, student_user_id, score, possible, answers, created_at,
-                        batch_id, institution_id, warnings, warning_count, status
-                    ) VALUES (
-                        gen_random_uuid(), $1, $2, 0, 100, '{}'::jsonb, NOW(),
-                        $3, $4, $5::jsonb, $6, 'in_progress'
-                    )
+                    SELECT id, warnings, warning_count, candidate_status
+                    FROM quiz_attempts
+                    WHERE quiz_id = $1 AND student_user_id = $2
+                    ORDER BY (CASE WHEN status = 'in_progress' THEN 0 ELSE 1 END), created_at DESC
+                    LIMIT 1
                     """,
                     q_uuid, u_uuid,
-                    b_row["batch_id"] if b_row else None,
-                    b_row["institution_id"] if b_row else None,
-                    json.dumps(current_warnings), new_count
                 )
+
+                current_warnings: list[dict[str, Any]] = []
+                if existing and existing["warnings"]:
+                    current_warnings = _parse_json_list(existing["warnings"])
+
+                current_warnings.append({
+                    "type": str(warning_type)[:50],
+                    "detail": str(detail or "")[:300],
+                    "timestamp": _now().isoformat(),
+                })
+                new_count = len(current_warnings)
+                auto_submit = new_count >= max_warnings
+
+                if existing:
+                    await conn.execute(
+                        """
+                        UPDATE quiz_attempts
+                        SET warnings = $1::jsonb,
+                            warning_count = $2,
+                            candidate_status = CASE WHEN candidate_status = 'NOT_STARTED' THEN 'IN_PROGRESS' ELSE candidate_status END
+                        WHERE id = $3
+                        """,
+                        json.dumps(current_warnings), new_count, existing["id"]
+                    )
+                else:
+                    b_row = await conn.fetchrow(
+                        "SELECT batch_id, institution_id FROM student_profiles WHERE user_id = $1",
+                        u_uuid
+                    )
+                    await conn.execute(
+                        """
+                        INSERT INTO quiz_attempts (
+                            id, quiz_id, student_user_id, score, possible, answers, created_at,
+                            batch_id, institution_id, warnings, warning_count, status, candidate_status
+                        ) VALUES (
+                            gen_random_uuid(), $1, $2, 0, 100, '{}'::jsonb, NOW(),
+                            $3, $4, $5::jsonb, $6, 'in_progress', 'IN_PROGRESS'
+                        )
+                        """,
+                        q_uuid, u_uuid,
+                        b_row["batch_id"] if b_row else None,
+                        b_row["institution_id"] if b_row else None,
+                        json.dumps(current_warnings), new_count
+                    )
 
         return {
             "warning_count": new_count,
             "max_warnings": max_warnings,
             "auto_submit": auto_submit,
         }
+
+    @classmethod
+    async def save_camera_snapshot(
+        cls,
+        ctx: ScopeContext,
+        quiz_id: str,
+        image_data: str,
+        event_type: str = "PERIODIC",
+        timestamp: datetime | None = None,
+        attempt_id: str | None = None,
+    ) -> dict[str, Any]:
+        q_uuid = _safe_uuid(quiz_id)
+        u_uuid = _safe_uuid(ctx.user_id)
+        att_uuid = _safe_uuid(attempt_id)
+        if not q_uuid:
+            raise NotFound("Assessment not found")
+
+        async with get_pg_connection() as conn:
+            if not att_uuid:
+                att_row = await conn.fetchrow(
+                    """
+                    SELECT id FROM quiz_attempts
+                    WHERE quiz_id = $1 AND student_user_id = $2
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    q_uuid, u_uuid
+                )
+                if att_row:
+                    att_uuid = att_row["id"]
+
+            snap_id = uuid.uuid4()
+            now_ts = timestamp or _now()
+            await conn.execute(
+                """
+                INSERT INTO quiz_camera_snapshots (
+                    id, quiz_id, student_user_id, attempt_id, snapshot_timestamp, event_type, image_data, created_at
+                ) VALUES (
+                    $1, $2, $3, $4, $5, $6, $7, NOW()
+                )
+                """,
+                snap_id, q_uuid, u_uuid, att_uuid, now_ts, str(event_type)[:64], image_data
+            )
+            if att_uuid:
+                await conn.execute(
+                    "UPDATE quiz_attempts SET last_camera_frame_at = NOW(), camera_status = 'active' WHERE id = $1",
+                    att_uuid
+                )
+
+            return {
+                "id": str(snap_id),
+                "quizId": str(q_uuid),
+                "studentUserId": str(u_uuid),
+                "attemptId": str(att_uuid) if att_uuid else None,
+                "timestamp": now_ts.isoformat(),
+                "eventType": event_type,
+            }
 
     @classmethod
     async def get_student_attempt_timing(
@@ -907,7 +1289,7 @@ class QuizRepository:
             overall_duration_seconds = overall_duration_minutes * 60
 
             attempt = await conn.fetchrow(
-                "SELECT id, created_at, completed_at, score, answers, status, question_states FROM quiz_attempts WHERE quiz_id = $1 AND student_user_id = $2",
+                "SELECT id, created_at, completed_at, score, answers, status, question_states, candidate_status, remaining_seconds, is_recovered FROM quiz_attempts WHERE quiz_id = $1 AND student_user_id = $2",
                 q_uuid, student_user_id,
             )
 
@@ -918,6 +1300,8 @@ class QuizRepository:
                 return {
                     "hasStarted": False,
                     "status": "not_started",
+                    "candidateStatus": "NOT_STARTED",
+                    "canResume": False,
                     "answers": {},
                     "timingState": {
                         "timing_mode": timing_mode,
@@ -947,7 +1331,9 @@ class QuizRepository:
 
             att_id = attempt["id"]
             started_at = as_utc(attempt["created_at"])
-            status = attempt["status"] or ("completed" if attempt["completed_at"] else "in_progress")
+            is_completed_db = bool(attempt["status"] == "completed" or attempt["completed_at"])
+            status = attempt["status"] or ("completed" if is_completed_db else "in_progress")
+            cand_status = attempt.get("candidate_status") or ("COMPLETED" if is_completed_db else "IN_PROGRESS")
             answers = _parse_json_dict(attempt["answers"]) if attempt["answers"] else {}
             q_states = _parse_json_dict(attempt["question_states"]) if attempt["question_states"] else {}
 
@@ -956,20 +1342,26 @@ class QuizRepository:
 
             if timing_mode == "FIXED_TOTAL":
                 overall_remaining_seconds = max(0.0, overall_duration_seconds - elapsed_seconds)
-                if overall_remaining_seconds <= 0:
+                if overall_remaining_seconds <= 0 and not is_completed_db and not attempt.get("is_recovered"):
                     is_expired = True
 
                 if status != "completed" and is_expired:
                     status = "completed"
+                    cand_status = "AUTO_SUBMITTED"
                     await conn.execute(
-                        "UPDATE quiz_attempts SET status = 'completed', completed_at = $1 WHERE id = $2",
+                        "UPDATE quiz_attempts SET status = 'completed', candidate_status = 'AUTO_SUBMITTED', submission_reason = 'TIMER_EXPIRED', completed_at = $1 WHERE id = $2",
                         now_utc, att_id,
                     )
+
+                can_resume = (status == "in_progress" and not is_expired and not is_completed_db)
 
                 return {
                     "hasStarted": True,
                     "attemptId": str(att_id),
                     "status": status,
+                    "candidateStatus": cand_status,
+                    "canResume": can_resume,
+                    "isCompleted": bool(status == "completed" or is_completed_db),
                     "answers": answers,
                     "timingState": {
                         "timing_mode": "FIXED_TOTAL",
@@ -1034,10 +1426,15 @@ class QuizRepository:
                         now_utc, att_id,
                     )
 
+                can_resume = (status == "in_progress" and not is_expired and not is_completed_db)
+
                 return {
                     "hasStarted": True,
                     "attemptId": str(att_id),
                     "status": status,
+                    "candidateStatus": cand_status,
+                    "canResume": can_resume,
+                    "isCompleted": bool(status == "completed" or is_completed_db),
                     "answers": answers,
                     "timingState": {
                         "timing_mode": "PER_QUESTION",
@@ -1065,6 +1462,114 @@ class QuizRepository:
                     }
                 }
 
+    @staticmethod
+    def _generate_shuffle_order(
+        q_list: list[dict[str, Any]],
+        settings_dict: dict[str, Any] | None = None,
+    ) -> tuple[list[str], dict[str, list[str]]]:
+        """Generates a randomized (or canonical) question ID list and per-question option ID map."""
+        s = settings_dict or {}
+        shuffle_q = bool(s.get("random_questions", True))
+        shuffle_o = bool(s.get("random_options", True))
+        rng = random.SystemRandom()
+
+        q_order = [str(q.get("id")) for q in q_list if q.get("id") is not None]
+        if shuffle_q and len(q_order) > 1:
+            rng.shuffle(q_order)
+
+        o_order: dict[str, list[str]] = {}
+        for q in q_list:
+            qid = str(q.get("id"))
+            opts = q.get("options")
+            if isinstance(opts, list):
+                opt_ids = [str(o.get("id", chr(65 + i))) for i, o in enumerate(opts)]
+            elif isinstance(opts, dict):
+                opt_ids = [str(k) for k in opts.keys()]
+            else:
+                opt_ids = []
+            if shuffle_o and len(opt_ids) > 1:
+                rng.shuffle(opt_ids)
+            o_order[qid] = opt_ids
+        return q_order, o_order
+
+    @classmethod
+    async def _ensure_attempt_shuffle_order(
+        cls,
+        conn: Any,
+        attempt_id: uuid.UUID,
+        q_list: list[dict[str, Any]],
+        settings_dict: dict[str, Any] | None = None,
+    ) -> tuple[list[str], dict[str, list[str]]]:
+        """Atomically persists question_order & option_order on an attempt if not already set."""
+        row = await conn.fetchrow(
+            "SELECT question_order, option_order FROM quiz_attempts WHERE id = $1",
+            attempt_id,
+        )
+        q_order = _parse_json_list(row["question_order"]) if row and row["question_order"] else []
+        o_order = _parse_json_dict(row["option_order"]) if row and row["option_order"] else {}
+        if q_order and o_order:
+            return [str(x) for x in q_order], o_order
+
+        new_q_order, new_o_order = cls._generate_shuffle_order(q_list, settings_dict)
+        await conn.execute(
+            """
+            UPDATE quiz_attempts
+            SET question_order = CASE WHEN question_order IS NULL OR question_order = '[]'::jsonb THEN $2::jsonb ELSE question_order END,
+                option_order = CASE WHEN option_order IS NULL OR option_order = '{}'::jsonb THEN $3::jsonb ELSE option_order END
+            WHERE id = $1
+            """,
+            attempt_id,
+            json.dumps(new_q_order),
+            json.dumps(new_o_order),
+        )
+        final_row = await conn.fetchrow(
+            "SELECT question_order, option_order FROM quiz_attempts WHERE id = $1",
+            attempt_id,
+        )
+        return (
+            [str(x) for x in (_parse_json_list(final_row["question_order"]) if final_row and final_row["question_order"] else new_q_order)],
+            _parse_json_dict(final_row["option_order"]) if final_row and final_row["option_order"] else new_o_order,
+        )
+
+    @staticmethod
+    def _apply_shuffle_order(
+        questions: list[dict[str, Any]],
+        question_order: list[str],
+        option_order: dict[str, list[str]],
+    ) -> list[dict[str, Any]]:
+        """Orders questions and their options deterministically using persisted IDs."""
+        by_id = {str(q.get("id")): q for q in questions}
+        ordered: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for qid in question_order:
+            q_item = by_id.get(str(qid))
+            if q_item and str(qid) not in seen:
+                ordered.append(dict(q_item))
+                seen.add(str(qid))
+        for q in questions:
+            qid = str(q.get("id"))
+            if qid not in seen:
+                ordered.append(dict(q))
+                seen.add(qid)
+
+        for q in ordered:
+            qid = str(q.get("id"))
+            o_ids = option_order.get(qid)
+            opts = q.get("options") or []
+            if o_ids and isinstance(opts, list):
+                opt_map = {str(o.get("id")): o for o in opts}
+                new_opts = []
+                seen_opts: set[str] = set()
+                for oid in o_ids:
+                    if str(oid) in opt_map and str(oid) not in seen_opts:
+                        new_opts.append(opt_map[str(oid)])
+                        seen_opts.add(str(oid))
+                for o in opts:
+                    if str(o.get("id")) not in seen_opts:
+                        new_opts.append(o)
+                q["options"] = new_opts
+        return ordered
+
     @classmethod
     async def start_or_resume_quiz_attempt(
         cls,
@@ -1078,7 +1583,7 @@ class QuizRepository:
 
         async with get_pg_connection() as conn:
             quiz = await conn.fetchrow(
-                "SELECT id, questions, settings, duration_minutes, max_score, status, timing_mode, opens_at, closes_at FROM quizzes WHERE id = $1 AND status = 'active'",
+                "SELECT id, questions, settings, duration_minutes, max_score, allow_retake, status, timing_mode, opens_at, closes_at FROM quizzes WHERE id = $1 AND status = 'active'",
                 q_uuid,
             )
             if not quiz:
@@ -1090,34 +1595,89 @@ class QuizRepository:
             if quiz["closes_at"] and now_utc > as_utc(quiz["closes_at"]):
                 raise BusinessRuleViolation("Assessment schedule has ended. Status: Expired")
 
-            # Check if attempt already exists
-            existing = await conn.fetchrow(
-                "SELECT id, created_at, completed_at, score, answers, status FROM quiz_attempts WHERE quiz_id = $1 AND student_user_id = $2",
-                q_uuid, student_user_id,
-            )
-
-            now_utc = datetime.now(timezone.utc)
-            if not existing:
-                b_row = await conn.fetchrow(
-                    "SELECT batch_id, institution_id FROM student_profiles WHERE user_id = $1",
-                    student_user_id,
-                )
-                att_id = uuid.uuid4()
+            async with conn.transaction():
                 await conn.execute(
-                    """
-                    INSERT INTO quiz_attempts (
-                        id, quiz_id, student_user_id, score, possible, answers, created_at,
-                        batch_id, institution_id, warnings, warning_count, status, question_states
-                    ) VALUES (
-                        $1, $2, $3, 0, $4, '{}'::jsonb, $5,
-                        $6, $7, '[]'::jsonb, 0, 'in_progress', '{}'::jsonb
-                    )
-                    """,
-                    att_id, q_uuid, student_user_id,
-                    int(quiz["max_score"] or 100), now_utc,
-                    b_row["batch_id"] if b_row else None,
-                    b_row["institution_id"] if b_row else None,
+                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    f"{q_uuid}:{student_user_id}",
                 )
+                # Check if attempt already exists (prioritize active in_progress attempt, else latest)
+                existing = await conn.fetchrow(
+                    """
+                    SELECT id, created_at, completed_at, score, answers, status, candidate_status, is_recovered
+                    FROM quiz_attempts
+                    WHERE quiz_id = $1 AND student_user_id = $2
+                    ORDER BY (CASE WHEN status = 'in_progress' THEN 0 ELSE 1 END), created_at DESC
+                    LIMIT 1
+                    """,
+                    q_uuid, student_user_id,
+                )
+
+                q_list = _parse_json_list(quiz["questions"])
+                settings_dict = _parse_json_dict(quiz["settings"]) if quiz["settings"] else {}
+
+                now_utc = datetime.now(timezone.utc)
+                if existing:
+                    is_completed = bool(existing["status"] == "completed" or existing["completed_at"])
+                    if is_completed:
+                        if not bool(quiz.get("allow_retake")) and not existing.get("is_recovered"):
+                            raise ScopeForbidden("Assessment attempt is already completed. Contact trainer for recovery.")
+                        # Allow retake: initialize a new attempt row with its own persisted shuffle order
+                        b_row = await conn.fetchrow(
+                            "SELECT batch_id, institution_id FROM student_profiles WHERE user_id = $1",
+                            student_user_id,
+                        )
+                        att_id = uuid.uuid4()
+                        q_order, o_order = cls._generate_shuffle_order(q_list, settings_dict)
+                        await conn.execute(
+                            """
+                            INSERT INTO quiz_attempts (
+                                id, quiz_id, student_user_id, score, possible, answers, created_at,
+                                batch_id, institution_id, warnings, warning_count, status, question_states,
+                                candidate_status, last_heartbeat_at, version, question_order, option_order
+                            ) VALUES (
+                                $1, $2, $3, 0, $4, '{}'::jsonb, $5,
+                                $6, $7, '[]'::jsonb, 0, 'in_progress', '{}'::jsonb,
+                                'IN_PROGRESS', NOW(), 1, $8::jsonb, $9::jsonb
+                            )
+                            """,
+                            att_id, q_uuid, student_user_id,
+                            int(quiz["max_score"] or 100), now_utc,
+                            b_row["batch_id"] if b_row else None,
+                            b_row["institution_id"] if b_row else None,
+                            json.dumps(q_order), json.dumps(o_order),
+                        )
+                    else:
+                        if existing["candidate_status"] in (None, "NOT_STARTED", "DISCONNECTED"):
+                            await conn.execute(
+                                "UPDATE quiz_attempts SET candidate_status = 'IN_PROGRESS', last_heartbeat_at = NOW() WHERE id = $1",
+                                existing["id"],
+                            )
+                        await cls._ensure_attempt_shuffle_order(conn, existing["id"], q_list, settings_dict)
+                else:
+                    b_row = await conn.fetchrow(
+                        "SELECT batch_id, institution_id FROM student_profiles WHERE user_id = $1",
+                        student_user_id,
+                    )
+                    att_id = uuid.uuid4()
+                    q_order, o_order = cls._generate_shuffle_order(q_list, settings_dict)
+                    await conn.execute(
+                        """
+                        INSERT INTO quiz_attempts (
+                            id, quiz_id, student_user_id, score, possible, answers, created_at,
+                            batch_id, institution_id, warnings, warning_count, status, question_states,
+                            candidate_status, last_heartbeat_at, version, question_order, option_order
+                        ) VALUES (
+                            $1, $2, $3, 0, $4, '{}'::jsonb, $5,
+                            $6, $7, '[]'::jsonb, 0, 'in_progress', '{}'::jsonb,
+                            'IN_PROGRESS', NOW(), 1, $8::jsonb, $9::jsonb
+                        )
+                        """,
+                        att_id, q_uuid, student_user_id,
+                        int(quiz["max_score"] or 100), now_utc,
+                        b_row["batch_id"] if b_row else None,
+                        b_row["institution_id"] if b_row else None,
+                        json.dumps(q_order), json.dumps(o_order),
+                    )
 
         return await cls.get_student_attempt_timing(quiz_id, student_user_id)
 
@@ -1129,11 +1689,18 @@ class QuizRepository:
         question_id: str,
         answer: Any,
         marked_for_review: bool = False,
+        version: int | None = None,
+        time_spent_seconds: float | None = None,
+        lock: bool = False,
     ) -> dict[str, Any]:
         q_uuid = _safe_uuid(quiz_id)
         u_uuid = _safe_uuid(ctx.user_id)
         if not q_uuid:
             raise NotFound("Assessment not found")
+
+        qid_str = str(question_id or "").strip()
+        if not qid_str:
+            raise ValidationError("Valid question ID is required")
 
         async with get_pg_connection() as conn:
             quiz_row = await conn.fetchrow(
@@ -1157,17 +1724,59 @@ class QuizRepository:
                 timing_mode = "FIXED_TOTAL"
 
             existing = await conn.fetchrow(
-                "SELECT id, answers, status, created_at, question_states FROM quiz_attempts WHERE quiz_id = $1 AND student_user_id = $2",
+                """
+                SELECT id, answers, status, created_at, question_states, version
+                FROM quiz_attempts
+                WHERE quiz_id = $1 AND student_user_id = $2
+                """,
                 q_uuid, u_uuid,
             )
             if existing and existing["status"] == "completed":
                 raise BusinessRuleViolation("Assessment has already been submitted")
 
-            server_now = datetime.now(timezone.utc)
             answers_dict: dict[str, Any] = _parse_json_dict(existing["answers"]) if existing and existing["answers"] else {}
             q_states: dict[str, Any] = _parse_json_dict(existing["question_states"]) if existing and existing["question_states"] else {}
 
-            qid_str = str(question_id)
+            # Backend-Enforced Question Locking Guard:
+            # If question is already locked, enforce immutability:
+            # - Same answer re-sent: return idempotent success
+            # - Modified answer attempt: reject with BusinessRuleViolation
+            if qid_str in q_states and q_states[qid_str].get("is_locked"):
+                prev_ans = answers_dict.get(qid_str)
+                if prev_ans == answer or (answer is None and prev_ans is not None):
+                    persisted_attempted = len([k for k, v in answers_dict.items() if v not in (None, '', [], {})])
+                    return {
+                        "saved": True,
+                        "questionId": qid_str,
+                        "version": q_states[qid_str].get("version", 1),
+                        "attemptId": str(existing["id"]),
+                        "status": "locked",
+                        "isAttempted": True,
+                        "isLocked": True,
+                        "markedForReview": bool(q_states[qid_str].get("marked_for_review")),
+                        "attemptedCount": persisted_attempted,
+                        "serverConfirmedAnswerCount": persisted_attempted,
+                        "lockedAt": q_states[qid_str].get("locked_at"),
+                    }
+                raise BusinessRuleViolation("This question is permanently locked and its answer cannot be modified.")
+
+            existing_q_state = q_states.get(qid_str) or {}
+            existing_ver = existing_q_state.get("version", 0)
+            if version is not None and existing_ver and version < existing_ver:
+                log.info("ignoring_stale_draft_write", extra={"question_id": qid_str, "incoming_ver": version, "existing_ver": existing_ver})
+                persisted_attempted = len([k for k, v in answers_dict.items() if v not in (None, '', [], {})])
+                return {
+                    "saved": True,
+                    "questionId": qid_str,
+                    "version": existing_ver,
+                    "status": "ignored_stale",
+                    "attemptedCount": persisted_attempted,
+                    "serverConfirmedAnswerCount": persisted_attempted,
+                    "isLocked": bool(existing_q_state.get("is_locked")),
+                }
+
+            new_version = (existing_ver + 1) if version is None else max(version, existing_ver + 1)
+            should_lock = bool(lock)
 
             if existing:
                 started_at = as_utc(existing["created_at"])
@@ -1175,13 +1784,13 @@ class QuizRepository:
 
                 if timing_mode == "FIXED_TOTAL":
                     total_dur = int(quiz_row["duration_minutes"] or 30) * 60
-                    if elapsed_seconds > total_dur + 5:
+                    if elapsed_seconds > total_dur + 30:
                         raise BusinessRuleViolation("Assessment total time limit has expired")
-                    if qid_str in q_states and q_states[qid_str].get("is_locked"):
-                        if answers_dict.get(qid_str) != answer:
-                            raise BusinessRuleViolation("Previous question is locked and cannot be modified")
+                    lock_on_ans = bool(settings_dict.get("lock_on_answer", False))
+                    should_lock = should_lock or lock_on_ans
                 else:
                     # PER_QUESTION
+                    should_lock = True
                     q_list = _parse_json_list(quiz_row["questions"])
                     default_q_dur = int(settings_dict.get("question_duration", 30))
                     q_limits = []
@@ -1205,51 +1814,85 @@ class QuizRepository:
                         ans_dur = max(1, target_limit - ans_rev_dur) if ans_rev_dur > 0 else target_limit
 
                         question_start = q_cum[target_idx]
-                        answering_deadline = question_start + ans_dur if ans_rev_dur > 0 else (question_start + ans_dur + 3.0)
+                        answering_deadline = question_start + ans_dur if ans_rev_dur > 0 else (question_start + ans_dur + 5.0)
 
                         if elapsed_seconds > answering_deadline:
                             raise BusinessRuleViolation("Answering period for this question has expired and answers are locked")
 
-                        if qid_str in q_states and q_states[qid_str].get("is_locked"):
-                            if answers_dict.get(qid_str) != answer:
-                                raise BusinessRuleViolation("Previous questions are locked for this timed assessment")
-
             answers_dict[qid_str] = answer
+            is_attempted = (
+                answer is not None
+                and answer != ""
+                and answer != []
+                and (not isinstance(answer, dict) or bool(answer))
+            )
             q_states[qid_str] = {
                 "question_id": qid_str,
                 "selected_answer": answer,
-                "is_attempted": answer is not None,
-                "is_locked": True,
+                "is_attempted": is_attempted,
+                "is_locked": should_lock,
+                "locked_at": server_now.isoformat() if should_lock else None,
+                "locked_by": str(u_uuid) if should_lock else None,
+                "lock_source": ("NEXT_AND_SAVE" if lock else ("PER_QUESTION_TIMER" if timing_mode == "PER_QUESTION" else ("SETTINGS_LOCK" if should_lock else None))),
+                "version": new_version,
+                "marked_for_review": marked_for_review,
+                "time_spent_seconds": time_spent_seconds,
                 "submitted_at": server_now.isoformat(),
+                "save_action": "NEXT_AND_SAVE" if lock else "DRAFT",
             }
 
             if existing:
+                att_id = existing["id"]
                 await conn.execute(
-                    "UPDATE quiz_attempts SET answers = $1::jsonb, question_states = $2::jsonb WHERE id = $3",
-                    json.dumps(answers_dict), json.dumps(q_states), existing["id"]
+                    """
+                    UPDATE quiz_attempts
+                    SET answers = $1::jsonb,
+                        question_states = $2::jsonb,
+                        candidate_status = 'IN_PROGRESS',
+                        last_heartbeat_at = NOW(),
+                        version = COALESCE(version, 0) + 1
+                    WHERE id = $3
+                    """,
+                    json.dumps(answers_dict), json.dumps(q_states), att_id
                 )
             else:
                 b_row = await conn.fetchrow(
                     "SELECT batch_id, institution_id FROM student_profiles WHERE user_id = $1",
                     u_uuid
                 )
+                att_id = uuid.uuid4()
                 await conn.execute(
                     """
                     INSERT INTO quiz_attempts (
                         id, quiz_id, student_user_id, score, possible, answers, created_at,
-                        batch_id, institution_id, warnings, warning_count, status, question_states
+                        batch_id, institution_id, warnings, warning_count, status, question_states,
+                        candidate_status, last_heartbeat_at, version
                     ) VALUES (
-                        gen_random_uuid(), $1, $2, 0, 100, $3::jsonb, NOW(),
-                        $4, $5, '[]'::jsonb, 0, 'in_progress', $6::jsonb
+                        $1, $2, $3, 0, 100, $4::jsonb, NOW(),
+                        $5, $6, '[]'::jsonb, 0, 'in_progress', $7::jsonb,
+                        'IN_PROGRESS', NOW(), 1
                     )
                     """,
-                    q_uuid, u_uuid, json.dumps(answers_dict),
+                    att_id, q_uuid, u_uuid, json.dumps(answers_dict),
                     b_row["batch_id"] if b_row else None,
                     b_row["institution_id"] if b_row else None,
                     json.dumps(q_states)
                 )
 
-        return {"saved": True, "questionId": question_id}
+        attempted_count = len([k for k, v in answers_dict.items() if v not in (None, '', [], {})])
+        return {
+            "saved": True,
+            "questionId": qid_str,
+            "version": new_version,
+            "attemptId": str(att_id),
+            "status": "locked" if should_lock else "persisted",
+            "isAttempted": is_attempted,
+            "isLocked": should_lock,
+            "markedForReview": marked_for_review,
+            "attemptedCount": attempted_count,
+            "serverConfirmedAnswerCount": attempted_count,
+            "lockedAt": server_now.isoformat() if should_lock else None,
+        }
 
     @classmethod
     async def get_question_reveal(
@@ -1376,13 +2019,17 @@ class QuizRepository:
         async with get_pg_connection() as conn:
             rows = await conn.fetch(
                 """
-                SELECT q.id, q.title, q.kind, q.duration_minutes, q.max_score,
-                       q.opens_at, q.closes_at, q.status, q.quiz_code, q.settings,
-                       q.created_at, q.creator_trainer_id,
+                SELECT q.id, q.title, q.description, q.instructions, q.course_id, q.kind,
+                       q.duration_minutes, q.max_score, q.opens_at, q.closes_at, q.status,
+                       q.quiz_code, q.settings, q.timing_mode, q.created_at, q.creator_trainer_id,
+                       q.manually_ended, q.ended_at, q.edited_at, q.edited_by,
+                       CASE WHEN jsonb_typeof(q.questions) = 'array' THEN jsonb_array_length(q.questions) ELSE 0 END AS question_count,
                        (SELECT COUNT(*) FROM quiz_attempts qa WHERE qa.quiz_id = q.id) as total_attempts,
-                       (SELECT COUNT(*) FROM quiz_attempts qa WHERE qa.quiz_id = q.id AND qa.status = 'completed') as submitted_attempts
+                       (SELECT COUNT(*) FROM quiz_attempts qa WHERE qa.quiz_id = q.id AND qa.status = 'completed') as submitted_attempts,
+                       (SELECT COUNT(*) FROM quiz_feedback qf WHERE qf.quiz_id = q.id) as feedback_count
                 FROM quizzes q
-                WHERE (
+                WHERE q.deleted_at IS NULL
+                  AND (
                     q.creator_trainer_id = $1
                     OR EXISTS (
                         SELECT 1 FROM quiz_batch_assignments qba
@@ -1419,23 +2066,50 @@ class QuizRepository:
                         "batchCode": a["batch_code"],
                     })
 
+        now_utc = datetime.now(timezone.utc)
         items = []
         for r in rows:
+            is_creator = r["creator_trainer_id"] == t_uuid
+            can_manage = is_creator or ctx.role in (Role.ADMIN, Role.SUPER_ADMIN) or bool(assignments_by_quiz.get(r["id"]))
+            lifecycle_status, pub_status = compute_quiz_lifecycle(
+                r["status"], r["opens_at"], r["closes_at"], bool(r["manually_ended"]), now_utc
+            )
+            can_edit = bool(can_manage and lifecycle_status not in ("CANCELLED",))
+            edit_reason = None
+            if not can_manage:
+                edit_reason = "Only the quiz creator, assigned batch trainer, or admin can edit this assessment."
+            elif lifecycle_status == "CANCELLED":
+                edit_reason = "Cancelled assessments cannot be edited."
+
             items.append({
                 "id": str(r["id"]),
                 "title": r["title"],
+                "description": r["description"],
+                "instructions": r["instructions"],
+                "courseId": str(r["course_id"]) if r["course_id"] else None,
                 "kind": r["kind"] or "quiz",
                 "quizCode": r["quiz_code"],
                 "durationMinutes": r["duration_minutes"],
                 "maxScore": r["max_score"],
+                "questions": int(r["question_count"] or 0),
                 "opensAt": r["opens_at"].isoformat() if r["opens_at"] else None,
                 "closesAt": r["closes_at"].isoformat() if r["closes_at"] else None,
                 "status": r["status"],
+                "lifecycleStatus": lifecycle_status,
+                "publicationStatus": pub_status,
+                "manuallyEnded": bool(r["manually_ended"]),
+                "endedAt": r["ended_at"].isoformat() if r["ended_at"] else None,
+                "editedAt": r["edited_at"].isoformat() if r["edited_at"] else None,
+                "timingMode": r["timing_mode"] or "FIXED_TOTAL",
                 "settings": r["settings"] or {},
                 "createdAt": r["created_at"].isoformat() if r["created_at"] else None,
-                "isCreator": r["creator_trainer_id"] == t_uuid,
+                "isCreator": is_creator,
+                "canEdit": can_edit,
+                "editRestrictionReason": edit_reason,
+                "canDelete": bool(is_creator or ctx.role in (Role.ADMIN, Role.SUPER_ADMIN) or r["creator_trainer_id"] is None),
                 "totalAttempts": int(r["total_attempts"] or 0),
                 "submittedAttempts": int(r["submitted_attempts"] or 0),
+                "feedbackCount": int(r["feedback_count"] or 0),
                 "assignedBatches": assignments_by_quiz.get(r["id"], []),
             })
         return items
@@ -1574,8 +2248,9 @@ class QuizRepository:
             quiz = await conn.fetchrow(
                 """
                 SELECT id, title, description, instructions, course_id, kind, duration_minutes, max_score, opens_at, closes_at,
-                       questions, settings, quiz_code, status, creator_trainer_id, created_at, timing_mode
-                FROM quizzes WHERE id = $1
+                       questions, settings, quiz_code, status, creator_trainer_id, created_at, timing_mode,
+                       manually_ended, ended_at, edited_at
+                FROM quizzes WHERE id = $1 AND deleted_at IS NULL
                 """,
                 q_uuid
             )
@@ -1605,24 +2280,36 @@ class QuizRepository:
                 """,
                 q_uuid
             )
+            total_attempts = await conn.fetchval("SELECT COUNT(*) FROM quiz_attempts WHERE quiz_id = $1", q_uuid) or 0
 
+        lifecycle_status, pub_status = compute_quiz_lifecycle(
+            quiz["status"], quiz["opens_at"], quiz["closes_at"], bool(quiz["manually_ended"])
+        )
         return {
             "id": str(quiz["id"]),
             "title": quiz["title"],
-            "description": quiz.get("description"),
-            "instructions": quiz.get("instructions"),
-            "courseId": str(quiz["course_id"]) if quiz.get("course_id") else None,
+            "description": quiz["description"],
+            "instructions": quiz["instructions"],
+            "courseId": str(quiz["course_id"]) if quiz["course_id"] else None,
             "kind": quiz["kind"],
             "durationMinutes": quiz["duration_minutes"],
             "maxScore": quiz["max_score"],
             "opensAt": quiz["opens_at"].isoformat() if quiz["opens_at"] else None,
             "closesAt": quiz["closes_at"].isoformat() if quiz["closes_at"] else None,
             "quizCode": quiz["quiz_code"],
-            "timingMode": quiz.get("timing_mode") or "FIXED_TOTAL",
+            "timingMode": quiz["timing_mode"] or "FIXED_TOTAL",
             "settings": quiz["settings"] or {},
             "status": quiz["status"],
+            "lifecycleStatus": lifecycle_status,
+            "publicationStatus": pub_status,
+            "manuallyEnded": bool(quiz["manually_ended"]),
+            "endedAt": quiz["ended_at"].isoformat() if quiz["ended_at"] else None,
+            "editedAt": quiz["edited_at"].isoformat() if quiz["edited_at"] else None,
+            "totalAttempts": int(total_attempts),
             "questions": _parse_json_list(quiz["questions"]),
             "isCreator": is_owner,
+            "canEdit": bool((is_owner or has_batch or ctx.role in (Role.ADMIN, Role.SUPER_ADMIN)) and lifecycle_status != "CANCELLED"),
+            "canDelete": bool(is_owner or ctx.role in (Role.ADMIN, Role.SUPER_ADMIN) or quiz["creator_trainer_id"] is None),
             "assignedBatches": [{"batchId": str(b["batch_id"]), "batchName": b["batch_name"], "batchCode": b["batch_code"]} for b in batches],
         }
 
@@ -1650,119 +2337,187 @@ class QuizRepository:
             raise NotFound("Quiz not found")
 
         async with get_pg_connection() as conn:
-            quiz = await conn.fetchrow("SELECT id, creator_trainer_id, institution_id, status, opens_at, closes_at FROM quizzes WHERE id = $1", q_uuid)
-            if not quiz:
-                raise NotFound("Quiz not found")
-
-            if quiz["creator_trainer_id"] != t_uuid and ctx.role != Role.ADMIN and ctx.role != Role.SUPER_ADMIN:
-                raise ScopeForbidden("Only the quiz creator can edit this assessment")
-
-            eff_opens = as_utc(opens_at) if opens_at is not None else as_utc(quiz["opens_at"]) if quiz["opens_at"] else None
-            eff_closes = as_utc(closes_at) if closes_at is not None else as_utc(quiz["closes_at"]) if quiz["closes_at"] else None
-            if eff_opens and eff_closes and eff_closes <= eff_opens:
-                raise ValidationError("Assessment End Date & Time must be strictly after Start Date & Time")
-
-            updates = ["updated_at = NOW()"]
-            params: list[Any] = [q_uuid]
-
-            if title is not None:
-                params.append(title.strip())
-                updates.append(f"title = ${len(params)}")
-            if description is not None:
-                params.append(description)
-                updates.append(f"description = ${len(params)}")
-            if instructions is not None:
-                params.append(instructions)
-                updates.append(f"instructions = ${len(params)}")
-            if course_id is not None:
-                params.append(_safe_uuid(course_id))
-                updates.append(f"course_id = ${len(params)}")
-            if duration_minutes is not None:
-                params.append(max(1, duration_minutes))
-                updates.append(f"duration_minutes = ${len(params)}")
-            if max_score is not None:
-                params.append(max_score)
-                updates.append(f"max_score = ${len(params)}")
-            if opens_at is not None:
-                params.append(as_utc(opens_at))
-                updates.append(f"opens_at = ${len(params)}")
-            if closes_at is not None:
-                params.append(as_utc(closes_at))
-                updates.append(f"closes_at = ${len(params)}")
-            if questions is not None:
-                params.append(json.dumps(questions))
-                updates.append(f"questions = ${len(params)}::jsonb")
-            if settings is not None:
-                clean_settings = dict(settings or {})
-                timing_mode = (clean_settings.get("timing_mode") or "").upper()
-                if not timing_mode:
-                    timing_mode = "PER_QUESTION" if clean_settings.get("enable_timed_questions") else "FIXED_TOTAL"
-                clean_settings["timing_mode"] = timing_mode
-
-                ans_dur = int(clean_settings.get("answer_reveal_duration", 0))
-                clean_settings["answer_reveal_duration"] = max(0, ans_dur)
-
-                if timing_mode == "PER_QUESTION":
-                    clean_settings["enable_timed_questions"] = True
-                    q_dur = int(clean_settings.get("question_duration", 30))
-                    if ans_dur > 0 and q_dur <= ans_dur:
-                        raise ValidationError("question_duration must be strictly greater than answer_reveal_duration")
-                    clean_settings["question_duration"] = q_dur
-                    clean_settings["auto_advance"] = True
-                    clean_settings["allow_previous"] = False
-                    clean_settings["allow_modification"] = False
-                else:
-                    clean_settings["enable_timed_questions"] = False
-                    clean_settings["allow_previous"] = False
-                    clean_settings["allow_modification"] = False
-
-                clean_ranges, clean_messages = validate_performance_classification_settings(
-                    clean_settings.get("performance_classification"),
-                    clean_settings.get("motivational_feedback"),
+            async with conn.transaction():
+                quiz = await conn.fetchrow(
+                    """
+                    SELECT id, title, description, instructions, course_id, duration_minutes, max_score,
+                           creator_trainer_id, institution_id, status, opens_at, closes_at, questions,
+                           settings, timing_mode, manually_ended, edit_audit_log
+                    FROM quizzes WHERE id = $1 AND deleted_at IS NULL FOR UPDATE
+                    """,
+                    q_uuid,
                 )
-                clean_settings["performance_classification"] = clean_ranges
-                clean_settings["motivational_feedback"] = clean_messages
+                if not quiz:
+                    raise NotFound("Quiz not found")
 
-                params.append(json.dumps(clean_settings))
-                updates.append(f"settings = ${len(params)}::jsonb")
-                params.append(timing_mode)
-                updates.append(f"timing_mode = ${len(params)}")
-            if status is not None:
-                params.append(status)
-                updates.append(f"status = ${len(params)}")
+                is_owner = quiz["creator_trainer_id"] == t_uuid
+                has_batch = bool(await conn.fetchval(
+                    """
+                    SELECT 1 FROM quiz_batch_assignments qba
+                    JOIN batch_trainers bt ON bt.batch_id = qba.batch_id
+                    WHERE qba.quiz_id = $1 AND bt.trainer_user_id = $2 AND (bt.status = 'ACTIVE' OR bt.status IS NULL)
+                    """,
+                    q_uuid, t_uuid,
+                ))
+                if not is_owner and not has_batch and ctx.role not in (Role.ADMIN, Role.SUPER_ADMIN):
+                    raise ScopeForbidden("You are not authorized to edit this assessment")
 
-            sql = f"UPDATE quizzes SET {', '.join(updates)} WHERE id = $1"
-            await conn.execute(sql, *params)
+                attempt_count = await conn.fetchval(
+                    "SELECT COUNT(*) FROM quiz_attempts WHERE quiz_id = $1",
+                    q_uuid,
+                ) or 0
 
-            # Update batch assignments if provided
-            if batch_ids is not None:
-                b_uuids = [_safe_uuid(b) for b in batch_ids if _safe_uuid(b)]
-                for b_id in b_uuids:
-                    allowed = await conn.fetchval(
-                        """
-                        SELECT 1 FROM batch_trainers
-                        WHERE trainer_user_id = $1 AND batch_id = $2 AND (status = 'ACTIVE' OR status IS NULL)
-                        """,
-                        t_uuid, b_id
+                eff_opens = as_utc(opens_at) if opens_at is not None else (as_utc(quiz["opens_at"]) if quiz["opens_at"] else None)
+                eff_closes = as_utc(closes_at, end_of_day_if_date_only=True) if closes_at is not None else (as_utc(quiz["closes_at"], end_of_day_if_date_only=True) if quiz["closes_at"] else None)
+                if eff_opens and eff_closes and eff_closes <= eff_opens:
+                    raise ValidationError("Assessment End Date & Time must be strictly after Start Date & Time")
+
+                restricted_fields: list[str] = []
+                prev_settings = _parse_json_dict(quiz["settings"]) if quiz["settings"] else {}
+
+                updates = ["updated_at = NOW()", "edited_at = NOW()"]
+                params: list[Any] = [q_uuid, t_uuid]
+                updates.append("edited_by = $2")
+
+                audit_prev: dict[str, Any] = {}
+                audit_next: dict[str, Any] = {}
+
+                if title is not None and title.strip() != quiz["title"]:
+                    audit_prev["title"] = quiz["title"]
+                    audit_next["title"] = title.strip()
+                    params.append(title.strip())
+                    updates.append(f"title = ${len(params)}")
+                if description is not None and description != quiz["description"]:
+                    audit_prev["description"] = quiz["description"]
+                    audit_next["description"] = description
+                    params.append(description)
+                    updates.append(f"description = ${len(params)}")
+                if instructions is not None and instructions != quiz["instructions"]:
+                    audit_prev["instructions"] = quiz["instructions"]
+                    audit_next["instructions"] = instructions
+                    params.append(instructions)
+                    updates.append(f"instructions = ${len(params)}")
+                if course_id is not None:
+                    params.append(_safe_uuid(course_id))
+                    updates.append(f"course_id = ${len(params)}")
+                if duration_minutes is not None and max(1, duration_minutes) != quiz["duration_minutes"]:
+                    audit_prev["duration_minutes"] = quiz["duration_minutes"]
+                    audit_next["duration_minutes"] = max(1, duration_minutes)
+                    params.append(max(1, duration_minutes))
+                    updates.append(f"duration_minutes = ${len(params)}")
+                if max_score is not None and max_score != quiz["max_score"]:
+                    if attempt_count > 0:
+                        restricted_fields.append("maxScore")
+                    else:
+                        audit_prev["max_score"] = quiz["max_score"]
+                        audit_next["max_score"] = max_score
+                        params.append(max_score)
+                        updates.append(f"max_score = ${len(params)}")
+                if opens_at is not None:
+                    audit_prev["opens_at"] = quiz["opens_at"].isoformat() if quiz["opens_at"] else None
+                    audit_next["opens_at"] = eff_opens.isoformat() if eff_opens else None
+                    params.append(eff_opens)
+                    updates.append(f"opens_at = ${len(params)}")
+                if closes_at is not None:
+                    audit_prev["closes_at"] = quiz["closes_at"].isoformat() if quiz["closes_at"] else None
+                    audit_next["closes_at"] = eff_closes.isoformat() if eff_closes else None
+                    params.append(eff_closes)
+                    updates.append(f"closes_at = ${len(params)}")
+                if questions is not None:
+                    if attempt_count > 0:
+                        restricted_fields.append("questions")
+                    else:
+                        params.append(json.dumps(questions))
+                        updates.append(f"questions = ${len(params)}::jsonb")
+                if settings is not None:
+                    clean_settings = {**prev_settings, **dict(settings or {})}
+                    if attempt_count > 0 and "negative_marking" in (settings or {}) and settings.get("negative_marking") != prev_settings.get("negative_marking"):
+                        clean_settings["negative_marking"] = prev_settings.get("negative_marking", 0)
+                        restricted_fields.append("negativeMarking")
+
+                    timing_mode = (clean_settings.get("timing_mode") or quiz["timing_mode"] or "FIXED_TOTAL").upper()
+                    clean_settings["timing_mode"] = timing_mode
+
+                    ans_dur = int(clean_settings.get("answer_reveal_duration", 0))
+                    clean_settings["answer_reveal_duration"] = max(0, ans_dur)
+
+                    if timing_mode == "PER_QUESTION":
+                        clean_settings["enable_timed_questions"] = True
+                        q_dur = int(clean_settings.get("question_duration", 30))
+                        if ans_dur > 0 and q_dur <= ans_dur:
+                            raise ValidationError("question_duration must be strictly greater than answer_reveal_duration")
+                        clean_settings["question_duration"] = q_dur
+                        clean_settings["auto_advance"] = True
+                        clean_settings["allow_previous"] = False
+                        clean_settings["allow_modification"] = False
+                    else:
+                        clean_settings["enable_timed_questions"] = False
+
+                    clean_ranges, clean_messages = validate_performance_classification_settings(
+                        clean_settings.get("performance_classification"),
+                        clean_settings.get("motivational_feedback"),
                     )
-                    if not allowed and ctx.role != Role.ADMIN and ctx.role != Role.SUPER_ADMIN:
-                        raise ScopeForbidden(f"You are not authorized to assign assessments to batch {b_id}")
+                    clean_settings["performance_classification"] = clean_ranges
+                    clean_settings["motivational_feedback"] = clean_messages
 
-                await conn.execute(
-                    "UPDATE quiz_batch_assignments SET status = 'INACTIVE' WHERE quiz_id = $1 AND NOT (batch_id = ANY($2::uuid[]))",
-                    q_uuid, b_uuids
-                )
-                for b_id in b_uuids:
+                    params.append(json.dumps(clean_settings))
+                    updates.append(f"settings = ${len(params)}::jsonb")
+                    params.append(timing_mode)
+                    updates.append(f"timing_mode = ${len(params)}")
+                if status is not None and status != quiz["status"]:
+                    audit_prev["status"] = quiz["status"]
+                    audit_next["status"] = status
+                    params.append(status)
+                    updates.append(f"status = ${len(params)}")
+
+                audit_log = _parse_json_list(quiz["edit_audit_log"]) if quiz["edit_audit_log"] else []
+                audit_log.append({
+                    "editedBy": str(ctx.user_id),
+                    "editedAt": datetime.now(timezone.utc).isoformat(),
+                    "previous": audit_prev,
+                    "updated": audit_next,
+                    "restrictedFields": restricted_fields,
+                })
+                params.append(json.dumps(audit_log))
+                updates.append(f"edit_audit_log = ${len(params)}::jsonb")
+
+                sql = f"UPDATE quizzes SET {', '.join(updates)} WHERE id = $1"
+                await conn.execute(sql, *params)
+
+                if batch_ids is not None:
+                    b_uuids = [_safe_uuid(b) for b in batch_ids if _safe_uuid(b)]
+                    for b_id in b_uuids:
+                        allowed = await conn.fetchval(
+                            """
+                            SELECT 1 FROM batch_trainers
+                            WHERE trainer_user_id = $1 AND batch_id = $2 AND (status = 'ACTIVE' OR status IS NULL)
+                            """,
+                            t_uuid, b_id
+                        )
+                        if not allowed and ctx.role not in (Role.ADMIN, Role.SUPER_ADMIN):
+                            raise ScopeForbidden(f"You are not authorized to assign assessments to batch {b_id}")
+
                     await conn.execute(
-                        """
-                        INSERT INTO quiz_batch_assignments (id, quiz_id, batch_id, institution_id, assigned_by, assigned_at, status)
-                        VALUES (gen_random_uuid(), $1, $2, $3, $4, NOW(), 'ACTIVE')
-                        ON CONFLICT (quiz_id, batch_id) DO UPDATE SET status = 'ACTIVE'
-                        """,
-                        q_uuid, b_id, quiz["institution_id"], t_uuid
+                        "UPDATE quiz_batch_assignments SET status = 'INACTIVE' WHERE quiz_id = $1 AND NOT (batch_id = ANY($2::uuid[]))",
+                        q_uuid, b_uuids
                     )
+                    for b_id in b_uuids:
+                        await conn.execute(
+                            """
+                            INSERT INTO quiz_batch_assignments (id, quiz_id, batch_id, institution_id, assigned_by, assigned_at, status)
+                            VALUES (gen_random_uuid(), $1, $2, $3, $4, NOW(), 'ACTIVE')
+                            ON CONFLICT (quiz_id, batch_id) DO UPDATE SET status = 'ACTIVE'
+                            """,
+                            q_uuid, b_id, quiz["institution_id"], t_uuid
+                        )
 
-        return {"id": quiz_id, "updated": True}
+        canonical = await cls.get_trainer_quiz(ctx, quiz_id)
+        if restricted_fields:
+            canonical["restrictedFields"] = restricted_fields
+            canonical["restrictionMessage"] = (
+                f"Preserved original {', '.join(restricted_fields)} because {attempt_count} candidate attempt(s) already exist."
+            )
+        return canonical
 
     @classmethod
     async def delete_trainer_quiz(cls, ctx: ScopeContext, quiz_id: str) -> dict[str, Any]:
@@ -1772,16 +2527,46 @@ class QuizRepository:
             raise NotFound("Quiz not found")
 
         async with get_pg_connection() as conn:
-            quiz = await conn.fetchrow("SELECT id, creator_trainer_id FROM quizzes WHERE id = $1", q_uuid)
-            if not quiz:
-                raise NotFound("Quiz not found")
+            async with conn.transaction():
+                quiz = await conn.fetchrow(
+                    "SELECT id, creator_trainer_id, status FROM quizzes WHERE id = $1 AND deleted_at IS NULL",
+                    q_uuid,
+                )
+                if not quiz:
+                    raise NotFound("Quiz not found")
 
-            if quiz["creator_trainer_id"] != t_uuid and ctx.role != Role.ADMIN and ctx.role != Role.SUPER_ADMIN:
-                raise ScopeForbidden("Only the quiz creator can delete this assessment")
+                if (
+                    quiz["creator_trainer_id"] is not None
+                    and quiz["creator_trainer_id"] != t_uuid
+                    and ctx.role not in (Role.ADMIN, Role.SUPER_ADMIN)
+                ):
+                    raise ScopeForbidden("Only the quiz creator or an admin can delete this assessment")
 
-            await conn.execute("DELETE FROM quizzes WHERE id = $1", q_uuid)
+                has_records = bool(await conn.fetchval(
+                    """
+                    SELECT 1 FROM quiz_attempts WHERE quiz_id = $1
+                    UNION ALL
+                    SELECT 1 FROM assessment_reports WHERE quiz_id = $1
+                    LIMIT 1
+                    """,
+                    q_uuid,
+                ))
 
-        return {"id": quiz_id, "deleted": True}
+                # Soft-delete / archive when attempts or reports exist (and safely archive even when empty)
+                await conn.execute(
+                    """
+                    UPDATE quizzes
+                    SET deleted_at = NOW(),
+                        deleted_by = $2,
+                        status = 'cancelled',
+                        updated_at = NOW()
+                    WHERE id = $1
+                    """,
+                    q_uuid,
+                    t_uuid,
+                )
+
+        return {"id": quiz_id, "deleted": True, "archived": has_records}
 
     @classmethod
     async def assign_quiz_batches(cls, ctx: ScopeContext, quiz_id: str, batch_ids: list[str]) -> dict[str, Any]:
@@ -1829,7 +2614,128 @@ class QuizRepository:
         return {"quizId": quiz_id, "assignedBatches": len(b_uuids), "success": True}
 
     @classmethod
-    async def get_trainer_quiz_results(cls, ctx: ScopeContext, quiz_id: str, batch_id: str | None = None) -> dict[str, Any]:
+    async def fetch_canonical_export_attempts(
+        cls,
+        conn: Any,
+        q_uuid: uuid.UUID,
+        *,
+        batch_id: uuid.UUID | None = None,
+        trainer_user_id: uuid.UUID | None = None,
+        enforce_trainer_scope: bool = False,
+    ) -> list[Any]:
+        """Selects exactly one canonical attempt per (quiz_id, batch_id, student_user_id).
+
+        Rules:
+        1. Excludes SUPERSEDED_DUPLICATE / superseded / reconciled duplicate rows.
+        2. Prioritizes valid finalized submissions (COMPLETED, SUBMITTED, OFFLINE_SUBMITTED,
+           AUTO_SUBMITTED) over non-finalized attempts (IN_PROGRESS, ABANDONED, etc.).
+        3. Orders finalized submissions by latest submission timestamp
+           (completed_at / local_submitted_at), then created_at DESC, id DESC.
+        4. Deduplicates independently per batch so multi-batch students retain batch-specific rows.
+        """
+        scope_clause = ""
+        if enforce_trainer_scope:
+            scope_clause = """
+              AND (
+                b.id IN (SELECT batch_id FROM batch_trainers WHERE trainer_user_id = $2 AND (status = 'ACTIVE' OR status IS NULL))
+                OR $2 = (SELECT creator_trainer_id FROM quizzes WHERE id = $1)
+                OR $2 IN (SELECT id FROM users WHERE role IN ('ADMIN', 'SUPER_ADMIN'))
+              )
+            """
+            return await conn.fetch(
+                f"""
+                WITH ranked_export_attempts AS (
+                    SELECT qa.id, qa.student_user_id, u.name AS student_name, u.email AS student_email,
+                           sp.roll_number, b.id AS batch_id, b.name AS batch_name,
+                           qa.score, qa.possible, qa.percentage, qa.passed,
+                           qa.correct_count, qa.incorrect_count, qa.unattempted_count,
+                           qa.completed_at, qa.local_submitted_at, qa.time_taken_seconds,
+                           qa.warning_count, qa.warnings, qa.device_id, qa.status, qa.candidate_status,
+                           qa.submission_reason, qa.submission_source, qa.is_recovered, qa.created_at,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY qa.quiz_id, COALESCE(qa.batch_id, sp.batch_id), qa.student_user_id
+                               ORDER BY
+                                   CASE
+                                       WHEN qa.status = 'completed'
+                                            AND COALESCE(UPPER(qa.candidate_status), 'COMPLETED') IN ('COMPLETED', 'SUBMITTED', 'OFFLINE_SUBMITTED', 'AUTO_SUBMITTED')
+                                       THEN 0
+                                       ELSE 1
+                                   END ASC,
+                                   COALESCE(qa.completed_at, qa.local_submitted_at, qa.created_at) DESC NULLS LAST,
+                                   qa.created_at DESC,
+                                   qa.id DESC
+                           ) AS rn
+                    FROM quiz_attempts qa
+                    JOIN users u ON u.id = qa.student_user_id
+                    LEFT JOIN student_profiles sp ON sp.user_id = qa.student_user_id
+                    LEFT JOIN batches b ON b.id = COALESCE(qa.batch_id, sp.batch_id)
+                    WHERE qa.quiz_id = $1
+                      AND COALESCE(LOWER(qa.status), '') <> 'superseded'
+                      AND COALESCE(UPPER(qa.candidate_status), '') <> 'SUPERSEDED_DUPLICATE'
+                      AND COALESCE(UPPER(qa.submission_reason), '') <> 'RECONCILED_DUPLICATE_ACTIVE'
+                      {scope_clause}
+                      AND ($3::uuid IS NULL OR COALESCE(qa.batch_id, sp.batch_id) = $3)
+                )
+                SELECT *
+                FROM ranked_export_attempts
+                WHERE rn = 1
+                ORDER BY score DESC NULLS LAST, roll_number ASC NULLS LAST, student_name ASC
+                """,
+                q_uuid,
+                trainer_user_id,
+                batch_id,
+            )
+
+        return await conn.fetch(
+            """
+            WITH ranked_export_attempts AS (
+                SELECT qa.id, qa.student_user_id, u.name AS student_name, u.email AS student_email,
+                       sp.roll_number, COALESCE(qa.batch_id, sp.batch_id) AS batch_id, b.name AS batch_name,
+                       qa.score, qa.possible, qa.percentage, qa.passed,
+                       qa.correct_count, qa.incorrect_count, qa.unattempted_count,
+                       qa.completed_at, qa.local_submitted_at, qa.time_taken_seconds,
+                       qa.warning_count, qa.warnings, qa.device_id, qa.status, qa.candidate_status,
+                       qa.submission_reason, qa.submission_source, qa.is_recovered, qa.created_at,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY qa.quiz_id, COALESCE(qa.batch_id, sp.batch_id), qa.student_user_id
+                           ORDER BY
+                               CASE
+                                   WHEN qa.status = 'completed'
+                                        AND COALESCE(UPPER(qa.candidate_status), 'COMPLETED') IN ('COMPLETED', 'SUBMITTED', 'OFFLINE_SUBMITTED', 'AUTO_SUBMITTED')
+                                   THEN 0
+                                   ELSE 1
+                               END ASC,
+                               COALESCE(qa.completed_at, qa.local_submitted_at, qa.created_at) DESC NULLS LAST,
+                               qa.created_at DESC,
+                               qa.id DESC
+                       ) AS rn
+                FROM quiz_attempts qa
+                JOIN users u ON u.id = qa.student_user_id
+                LEFT JOIN student_profiles sp ON sp.user_id = qa.student_user_id
+                LEFT JOIN batches b ON b.id = COALESCE(qa.batch_id, sp.batch_id)
+                WHERE qa.quiz_id = $1
+                  AND COALESCE(LOWER(qa.status), '') <> 'superseded'
+                  AND COALESCE(UPPER(qa.candidate_status), '') <> 'SUPERSEDED_DUPLICATE'
+                  AND COALESCE(UPPER(qa.submission_reason), '') <> 'RECONCILED_DUPLICATE_ACTIVE'
+                  AND ($2::uuid IS NULL OR COALESCE(qa.batch_id, sp.batch_id) = $2)
+            )
+            SELECT *
+            FROM ranked_export_attempts
+            WHERE rn = 1
+            ORDER BY score DESC NULLS LAST, roll_number ASC NULLS LAST, student_name ASC
+            """,
+            q_uuid,
+            batch_id,
+        )
+
+    @classmethod
+    async def get_trainer_quiz_results(
+        cls,
+        ctx: ScopeContext,
+        quiz_id: str,
+        batch_id: str | None = None,
+        include_snapshots_data: bool = False,
+    ) -> dict[str, Any]:
         t_uuid = _safe_uuid(ctx.user_id)
         q_uuid = _safe_uuid(quiz_id)
         b_uuid = _safe_uuid(batch_id)
@@ -1841,45 +2747,85 @@ class QuizRepository:
             if not quiz:
                 raise NotFound("Quiz not found")
 
-            attempts = await conn.fetch(
-                """
-                SELECT qa.id, qa.student_user_id, u.name as student_name, u.email as student_email,
-                       sp.roll_number, b.id as batch_id, b.name as batch_name,
-                       qa.score, qa.possible, qa.percentage, qa.passed, qa.completed_at,
-                       qa.warning_count, qa.device_id
-                FROM quiz_attempts qa
-                JOIN users u ON u.id = qa.student_user_id
-                LEFT JOIN student_profiles sp ON sp.user_id = qa.student_user_id
-                LEFT JOIN batches b ON b.id = COALESCE(qa.batch_id, sp.batch_id)
-                WHERE qa.quiz_id = $1
-                  AND (
-                    b.id IN (SELECT batch_id FROM batch_trainers WHERE trainer_user_id = $2 AND (status = 'ACTIVE' OR status IS NULL))
-                    OR $2 = (SELECT creator_trainer_id FROM quizzes WHERE id = $1)
-                    OR $2 IN (SELECT id FROM users WHERE role IN ('ADMIN', 'SUPER_ADMIN'))
-                  )
-                  AND ($3::uuid IS NULL OR b.id = $3)
-                ORDER BY qa.score DESC
-                """,
-                q_uuid, t_uuid, b_uuid
+            attempts = await cls.fetch_canonical_export_attempts(
+                conn,
+                q_uuid,
+                batch_id=b_uuid,
+                trainer_user_id=t_uuid,
+                enforce_trainer_scope=True,
             )
+
+            # Retrieve persisted camera snapshots strictly for selected attempt IDs
+            selected_attempt_ids = [a["id"] for a in attempts]
+            snap_rows: list[Any] = []
+            if selected_attempt_ids:
+                if include_snapshots_data:
+                    snap_rows = await conn.fetch(
+                        """
+                        SELECT id, student_user_id, attempt_id, snapshot_timestamp, event_type, image_data
+                        FROM quiz_camera_snapshots
+                        WHERE quiz_id = $1 AND attempt_id = ANY($2::uuid[])
+                        ORDER BY snapshot_timestamp ASC
+                        """,
+                        q_uuid,
+                        selected_attempt_ids,
+                    )
+                else:
+                    snap_rows = await conn.fetch(
+                        """
+                        SELECT id, student_user_id, attempt_id, snapshot_timestamp, event_type
+                        FROM quiz_camera_snapshots
+                        WHERE quiz_id = $1 AND attempt_id = ANY($2::uuid[])
+                        ORDER BY snapshot_timestamp ASC
+                        """,
+                        q_uuid,
+                        selected_attempt_ids,
+                    )
+            snaps_by_attempt: dict[str, list[dict[str, Any]]] = {}
+            for s in snap_rows:
+                s_att_id = str(s["attempt_id"])
+                snaps_by_attempt.setdefault(s_att_id, []).append({
+                    "id": str(s["id"]),
+                    "attemptId": s_att_id,
+                    "timestamp": s["snapshot_timestamp"].isoformat() if s["snapshot_timestamp"] else None,
+                    "eventType": s["event_type"],
+                    "imageData": s["image_data"] if include_snapshots_data and "image_data" in s else None,
+                })
 
         results = []
         for i, a in enumerate(attempts, start=1):
+            stu_id = str(a["student_user_id"])
+            att_id = str(a["id"])
+            stu_snaps = snaps_by_attempt.get(att_id, [])
+            warning_cnt = int(a["warning_count"] or 0)
+            warning_items = _parse_json_list(a["warnings"]) if a["warnings"] else []
+            if warning_cnt == 0 and len(warning_items) > 0:
+                warning_cnt = len(warning_items)
+
             results.append({
                 "rank": i,
-                "attemptId": str(a["id"]),
-                "studentId": str(a["student_user_id"]),
+                "attemptId": att_id,
+                "studentId": stu_id,
                 "name": a["student_name"],
                 "email": a["student_email"],
                 "rollNumber": a["roll_number"] or "—",
                 "batchId": str(a["batch_id"]) if a["batch_id"] else None,
                 "batchName": a["batch_name"] or "—",
-                "score": int(a["score"]),
+                "score": int(a["score"] or 0),
                 "maxScore": int(a["possible"] or 100),
                 "percentage": float(a["percentage"]) if a["percentage"] is not None else 0.0,
                 "passed": a["passed"],
-                "warnings": int(a["warning_count"] or 0),
+                "warnings": warning_cnt,
+                "warningCount": warning_cnt,
+                "warningList": warning_items,
                 "completedAt": a["completed_at"].isoformat() if a["completed_at"] else None,
+                "submittedAt": (a["completed_at"] or a["local_submitted_at"]).isoformat() if (a["completed_at"] or a["local_submitted_at"]) else None,
+                "createdAt": a["created_at"].isoformat() if a["created_at"] else None,
+                "status": a["status"] or "submitted",
+                "candidateStatus": a["candidate_status"] or ("SUBMITTED" if a["status"] == "completed" else "IN_PROGRESS"),
+                "submissionReason": a["submission_reason"],
+                "isRecovered": bool(a["is_recovered"]),
+                "snapshots": stu_snaps,
             })
 
         return {
@@ -1982,6 +2928,881 @@ class QuizRepository:
             "eediSummary": summary,
             "studentBreakdown": list(by_student.values()),
         }
+
+    @classmethod
+    async def recover_assessment_attempt(
+        cls,
+        ctx: ScopeContext,
+        quiz_id: str,
+        attempt_id: str,
+        action: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        t_uuid = _safe_uuid(ctx.user_id)
+        q_uuid = _safe_uuid(quiz_id)
+        att_uuid = _safe_uuid(attempt_id)
+        if not q_uuid or not att_uuid:
+            raise NotFound("Assessment or attempt not found")
+
+        act = action.strip().upper()
+        if act not in ("RESTART", "RESUME"):
+            raise ValidationError("Recovery action must be RESTART or RESUME")
+
+        async with get_pg_connection() as conn:
+            async with conn.transaction():
+                quiz = await conn.fetchrow(
+                    "SELECT id, title, duration_minutes, creator_trainer_id FROM quizzes WHERE id = $1",
+                    q_uuid
+                )
+                if not quiz:
+                    raise NotFound("Assessment not found")
+
+                if ctx.role not in (Role.ADMIN, Role.SUPER_ADMIN) and str(quiz["creator_trainer_id"]) != str(ctx.user_id):
+                    is_assigned = await conn.fetchval(
+                        """
+                        SELECT 1 FROM quiz_batch_assignments qba
+                        JOIN batch_trainers bt ON bt.batch_id = qba.batch_id
+                        WHERE qba.quiz_id = $1 AND bt.trainer_user_id = $2 AND (bt.status = 'ACTIVE' OR bt.status IS NULL)
+                        """,
+                        q_uuid, t_uuid
+                    )
+                    if not is_assigned:
+                        raise ScopeForbidden("You are not authorized to recover attempts for this assessment")
+
+                att = await conn.fetchrow(
+                    """
+                    SELECT id, student_user_id, status, candidate_status, score, percentage,
+                           passed, answers, question_states, created_at, completed_at,
+                           submission_reason, warnings, warning_count, recovery_history
+                    FROM quiz_attempts
+                    WHERE id = $1 AND quiz_id = $2
+                    FOR UPDATE
+                    """,
+                    att_uuid, q_uuid
+                )
+                if not att:
+                    raise NotFound("Attempt record not found")
+
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    f"{q_uuid}:{att['student_user_id']}",
+                )
+
+                snapshot = {
+                    "attempt_id": str(att["id"]),
+                    "student_user_id": str(att["student_user_id"]),
+                    "previous_status": att["status"],
+                    "previous_candidate_status": att["candidate_status"],
+                    "score": att["score"],
+                    "percentage": float(att["percentage"]) if att["percentage"] is not None else 0.0,
+                    "passed": att["passed"],
+                    "answers": _parse_json_dict(att["answers"]),
+                    "question_states": _parse_json_dict(att["question_states"]),
+                    "submission_reason": att["submission_reason"],
+                    "completed_at": att["completed_at"].isoformat() if att["completed_at"] else None,
+                }
+
+                history = _parse_json_list(att["recovery_history"]) if att["recovery_history"] else []
+                history_entry = {
+                    "trainer_id": str(ctx.user_id),
+                    "action": act,
+                    "reason": reason,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "previous_status": att["status"],
+                    "previous_submission_reason": att["submission_reason"],
+                }
+                history.append(history_entry)
+
+                duration_mins = int(quiz["duration_minutes"] or 30)
+                prev_answers: dict[str, Any] = {}
+
+                if act == "RESTART":
+                    # Option A: Restart Assessment (Fresh attempt, reset answers, timer according to duration)
+                    await conn.execute(
+                        """
+                        UPDATE quiz_attempts
+                        SET answers = '{}'::jsonb,
+                            question_states = '{}'::jsonb,
+                            score = 0,
+                            percentage = 0.0,
+                            passed = FALSE,
+                            status = 'in_progress',
+                            candidate_status = 'IN_PROGRESS',
+                            current_question_index = 0,
+                            completed_at = NULL,
+                            submission_reason = NULL,
+                            abandonment_warning_at = NULL,
+                            abandonment_timeout_at = NULL,
+                            remaining_seconds = $2,
+                            created_at = NOW(),
+                            last_heartbeat_at = NOW(),
+                            is_recovered = TRUE,
+                            recovery_history = $3::jsonb
+                        WHERE id = $1
+                        """,
+                        att_uuid, duration_mins * 60, json.dumps(history)
+                    )
+                    res_remaining = duration_mins * 60
+                    res_q_idx = 0
+                else:
+                    # Option B: Resume Assessment (Restore last persisted answers, remaining time, do not restart Q1)
+                    prev_answers = _parse_json_dict(att["answers"])
+                    if att["created_at"] and att["completed_at"]:
+                        spent = max(0.0, (as_utc(att["completed_at"]) - as_utc(att["created_at"])).total_seconds())
+                        res_remaining = max(60, int((duration_mins * 60) - spent))
+                    else:
+                        spent = 0.0
+                        res_remaining = duration_mins * 60
+
+                    res_q_idx = max(0, len(prev_answers) - 1) if prev_answers else 0
+
+                    await conn.execute(
+                        """
+                        UPDATE quiz_attempts
+                        SET status = 'in_progress',
+                            candidate_status = 'IN_PROGRESS',
+                            completed_at = NULL,
+                            submission_reason = NULL,
+                            abandonment_warning_at = NULL,
+                            abandonment_timeout_at = NULL,
+                            remaining_seconds = $2,
+                            created_at = NOW() - make_interval(secs => $3),
+                            last_heartbeat_at = NOW(),
+                            is_recovered = TRUE,
+                            recovery_history = $4::jsonb
+                        WHERE id = $1
+                        """,
+                        att_uuid, res_remaining, float(spent), json.dumps(history)
+                    )
+
+                # Insert immutable audit record into quiz_recovery_logs
+                await conn.execute(
+                    """
+                    INSERT INTO quiz_recovery_logs (
+                        id, trainer_user_id, student_user_id, quiz_id, attempt_id,
+                        recovery_action, recovery_reason, previous_attempt_snapshot, created_at
+                    ) VALUES (
+                        gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7::jsonb, NOW()
+                    )
+                    """,
+                    t_uuid, att["student_user_id"], q_uuid, att_uuid,
+                    act, reason, json.dumps(snapshot)
+                )
+
+        # Broadcast update to supervisor hub
+        try:
+            from app.websocket.assessment_ws import assessment_hub
+            await assessment_hub.handle_attempt_recovered(
+                quiz_id=str(quiz_id),
+                user_id=str(att["student_user_id"]),
+                action=act,
+                remaining_seconds=res_remaining,
+                current_question_index=res_q_idx,
+            )
+        except Exception:
+            pass
+
+        return {
+            "success": True,
+            "action": act,
+            "attemptId": str(att_uuid),
+            "studentId": str(att["student_user_id"]),
+            "candidateStatus": "IN_PROGRESS",
+            "canResume": True,
+            "restoredAnswers": prev_answers,
+            "remainingSeconds": res_remaining,
+            "currentQuestionIndex": res_q_idx,
+            "recoveredAt": datetime.now(timezone.utc).isoformat(),
+        }
+
+    @classmethod
+    async def record_abandonment_warning(cls, ctx: ScopeContext, quiz_id: str) -> dict[str, Any]:
+        q_uuid = _safe_uuid(quiz_id)
+        u_uuid = _safe_uuid(ctx.user_id)
+        if not q_uuid:
+            raise NotFound("Assessment not found")
+
+        server_now = datetime.now(timezone.utc)
+        timeout_at = server_now + timedelta(seconds=20)
+
+        async with get_pg_connection() as conn:
+            att = await conn.fetchrow(
+                "SELECT id, status FROM quiz_attempts WHERE quiz_id = $1 AND student_user_id = $2",
+                q_uuid, u_uuid
+            )
+            if not att or att["status"] == "completed":
+                return {"active": False}
+
+            await conn.execute(
+                """
+                UPDATE quiz_attempts
+                SET abandonment_warning_at = $1,
+                    abandonment_timeout_at = $2,
+                    candidate_status = 'ABANDONMENT_WARNING',
+                    last_heartbeat_at = NOW()
+                WHERE id = $3
+                """,
+                server_now, timeout_at, att["id"]
+            )
+
+        try:
+            from app.websocket.assessment_ws import assessment_hub
+            await assessment_hub.handle_abandonment_warning(str(quiz_id), str(ctx.user_id), 20)
+        except Exception:
+            pass
+
+        return {
+            "success": True,
+            "abandonmentWarning": True,
+            "gracePeriodSeconds": 20,
+            "timeoutAt": timeout_at.isoformat(),
+        }
+
+    @classmethod
+    async def cancel_abandonment_warning(cls, ctx: ScopeContext, quiz_id: str) -> dict[str, Any]:
+        q_uuid = _safe_uuid(quiz_id)
+        u_uuid = _safe_uuid(ctx.user_id)
+        if not q_uuid:
+            raise NotFound("Assessment not found")
+
+        async with get_pg_connection() as conn:
+            att = await conn.fetchrow(
+                "SELECT id, status FROM quiz_attempts WHERE quiz_id = $1 AND student_user_id = $2",
+                q_uuid, u_uuid
+            )
+            if not att or att["status"] == "completed":
+                return {"restored": False}
+
+            await conn.execute(
+                """
+                UPDATE quiz_attempts
+                SET abandonment_warning_at = NULL,
+                    abandonment_timeout_at = NULL,
+                    candidate_status = 'IN_PROGRESS',
+                    last_heartbeat_at = NOW()
+                WHERE id = $1
+                """,
+                att["id"]
+            )
+
+        try:
+            from app.websocket.assessment_ws import assessment_hub
+            await assessment_hub.handle_abandonment_cancel(str(quiz_id), str(ctx.user_id))
+        except Exception:
+            pass
+
+        return {
+            "success": True,
+            "restored": True,
+            "candidateStatus": "IN_PROGRESS",
+        }
+
+    @classmethod
+    async def handle_abandonment_timeout(cls, ctx: ScopeContext, quiz_id: str) -> dict[str, Any]:
+        return await cls.submit_quiz_attempt(
+            ctx=ctx,
+            quiz_id=quiz_id,
+            answers=None,
+            submission_reason="ABANDONMENT_TIMEOUT",
+        )
+
+    @classmethod
+    async def mark_connection_lost_if_active(
+        cls,
+        quiz_id: str,
+        user_id: str,
+        *,
+        grace_seconds_override: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Marks an active in_progress attempt as SUBMISSION_PROCESSING with a persistent grace deadline."""
+        q_uuid = _safe_uuid(quiz_id)
+        u_uuid = _safe_uuid(user_id)
+        if not q_uuid or not u_uuid:
+            return None
+
+        async with get_pg_connection() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", f"{q_uuid}:{u_uuid}")
+                quiz_row = await conn.fetchrow(
+                    "SELECT id, settings, connection_grace_seconds FROM quizzes WHERE id = $1",
+                    q_uuid,
+                )
+                att = await conn.fetchrow(
+                    """
+                    SELECT id, status, candidate_status, connection_lost_at, grace_deadline_at
+                    FROM quiz_attempts
+                    WHERE quiz_id = $1 AND student_user_id = $2
+                      AND status = 'in_progress'
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    FOR UPDATE
+                    """,
+                    q_uuid, u_uuid,
+                )
+                if not att:
+                    return None
+                if (att["candidate_status"] or "").upper() == "OFFLINE_SYNC_PENDING":
+                    return None
+
+                grace_secs = (
+                    max(1, int(grace_seconds_override))
+                    if grace_seconds_override is not None
+                    else cls._resolve_connection_grace_seconds(quiz_row)
+                )
+
+                # Idempotent: do NOT reset an existing grace_deadline_at on duplicate disconnect events
+                if att["grace_deadline_at"] is not None:
+                    return {
+                        "attemptId": str(att["id"]),
+                        "graceDeadlineAt": att["grace_deadline_at"].isoformat(),
+                        "graceSeconds": grace_secs,
+                        "alreadyPending": True,
+                    }
+
+                updated = await conn.fetchrow(
+                    """
+                    UPDATE quiz_attempts
+                    SET connection_lost_at = NOW(),
+                        grace_deadline_at = NOW() + make_interval(secs => $2),
+                        candidate_status = 'SUBMISSION_PROCESSING'
+                    WHERE id = $1
+                    RETURNING grace_deadline_at
+                    """,
+                    att["id"],
+                    float(grace_secs),
+                )
+                return {
+                    "attemptId": str(att["id"]),
+                    "graceDeadlineAt": updated["grace_deadline_at"].isoformat() if updated else None,
+                    "graceSeconds": grace_secs,
+                    "alreadyPending": False,
+                }
+
+    @classmethod
+    async def cancel_connection_loss_on_reconnect(cls, quiz_id: str, user_id: str) -> dict[str, Any]:
+        """Cancels a pending connection-loss grace timer if the student reconnects in time."""
+        q_uuid = _safe_uuid(quiz_id)
+        u_uuid = _safe_uuid(user_id)
+        if not q_uuid or not u_uuid:
+            return {"finalized": False, "restored": False}
+
+        finalized_result: dict[str, Any] | None = None
+        async with get_pg_connection() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", f"{q_uuid}:{u_uuid}")
+                att = await conn.fetchrow(
+                    """
+                    SELECT id, score, possible, percentage, passed, performance_category,
+                           motivational_message, correct_count, incorrect_count, unattempted_count,
+                           status, candidate_status, answers, question_states, completed_at, submission_reason,
+                           warnings, warning_count, is_recovered, grace_deadline_at, batch_id, institution_id
+                    FROM quiz_attempts
+                    WHERE quiz_id = $1 AND student_user_id = $2
+                      AND COALESCE(LOWER(status), '') <> 'superseded'
+                    ORDER BY (CASE WHEN status = 'in_progress' THEN 0 ELSE 1 END), created_at DESC
+                    LIMIT 1
+                    FOR UPDATE
+                    """,
+                    q_uuid, u_uuid,
+                )
+                if not att:
+                    return {"finalized": False, "restored": False}
+                if att["status"] == "completed":
+                    return {"finalized": True, "restored": False, "candidateStatus": att["candidate_status"] or "COMPLETED"}
+
+                if att["grace_deadline_at"] and datetime.now(timezone.utc) >= as_utc(att["grace_deadline_at"]):
+                    quiz = await conn.fetchrow(
+                        "SELECT id, title, questions, max_score, allow_retake, closes_at, batch_id, institution_id, settings FROM quizzes WHERE id = $1",
+                        q_uuid,
+                    )
+                    if quiz:
+                        finalized_result = await cls._finalize_attempt_in_tx(
+                            conn,
+                            quiz=quiz,
+                            existing=att,
+                            q_uuid=q_uuid,
+                            u_uuid=u_uuid,
+                            student_batch_id=att["batch_id"],
+                            student_inst_id=att["institution_id"],
+                            submission_reason="AUTO_SUBMITTED_CONNECTION_TIMEOUT",
+                            answer_source="SERVER_PERSISTED",
+                        )
+                else:
+                    await conn.execute(
+                        """
+                        UPDATE quiz_attempts
+                        SET connection_lost_at = NULL,
+                            grace_deadline_at = NULL,
+                            abandonment_warning_at = NULL,
+                            abandonment_timeout_at = NULL,
+                            candidate_status = CASE
+                                WHEN UPPER(COALESCE(candidate_status, '')) = 'OFFLINE_SYNC_PENDING' THEN candidate_status
+                                ELSE 'IN_PROGRESS'
+                            END,
+                            last_heartbeat_at = NOW()
+                        WHERE id = $1
+                        """,
+                        att["id"],
+                    )
+                    return {"finalized": False, "restored": True}
+
+        if finalized_result:
+            try:
+                from app.websocket.assessment_ws import assessment_hub
+                await assessment_hub.handle_submit(str(quiz_id), str(user_id), {
+                    "score": finalized_result["score"],
+                    "passed": finalized_result["passed"],
+                    "percentage": finalized_result["percentage"],
+                    "submission_reason": finalized_result["submissionReason"],
+                    "candidate_status": finalized_result["candidateStatus"],
+                })
+            except Exception:
+                pass
+            return {"finalized": True, "restored": False, "result": finalized_result}
+        return {"finalized": False, "restored": False}
+
+    @classmethod
+    async def sweep_expired_grace_deadlines(cls, quiz_id: str | None = None) -> list[dict[str, Any]]:
+        """Atomically auto-submits all in_progress attempts whose grace_deadline_at has expired."""
+        q_filter = _safe_uuid(quiz_id) if quiz_id else None
+        finalized_events: list[tuple[str, str, dict[str, Any]]] = []
+
+        async with get_pg_connection() as conn:
+            expired_rows = await conn.fetch(
+                """
+                SELECT id, quiz_id, student_user_id
+                FROM quiz_attempts
+                WHERE status = 'in_progress'
+                  AND grace_deadline_at IS NOT NULL
+                  AND grace_deadline_at <= NOW()
+                  AND COALESCE(UPPER(candidate_status), '') <> 'OFFLINE_SYNC_PENDING'
+                  AND ($1::uuid IS NULL OR quiz_id = $1)
+                ORDER BY grace_deadline_at ASC
+                LIMIT 50
+                """,
+                q_filter,
+            )
+
+            for row in expired_rows:
+                q_uuid = row["quiz_id"]
+                u_uuid = row["student_user_id"]
+                async with conn.transaction():
+                    await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", f"{q_uuid}:{u_uuid}")
+                    att = await conn.fetchrow(
+                        """
+                        SELECT id, score, possible, percentage, passed, performance_category,
+                               motivational_message, correct_count, incorrect_count, unattempted_count,
+                               status, candidate_status, answers, question_states, completed_at, submission_reason,
+                               warnings, warning_count, is_recovered, grace_deadline_at, batch_id, institution_id
+                        FROM quiz_attempts
+                        WHERE id = $1
+                        FOR UPDATE
+                        """,
+                        row["id"],
+                    )
+                    if (
+                        not att
+                        or att["status"] != "in_progress"
+                        or not att["grace_deadline_at"]
+                        or datetime.now(timezone.utc) < as_utc(att["grace_deadline_at"])
+                    ):
+                        continue
+                    quiz = await conn.fetchrow(
+                        "SELECT id, title, questions, max_score, allow_retake, closes_at, batch_id, institution_id, settings FROM quizzes WHERE id = $1",
+                        q_uuid,
+                    )
+                    if not quiz:
+                        continue
+                    res = await cls._finalize_attempt_in_tx(
+                        conn,
+                        quiz=quiz,
+                        existing=att,
+                        q_uuid=q_uuid,
+                        u_uuid=u_uuid,
+                        student_batch_id=att["batch_id"],
+                        student_inst_id=att["institution_id"],
+                        submission_reason="AUTO_SUBMITTED_CONNECTION_TIMEOUT",
+                        answer_source="SERVER_PERSISTED",
+                    )
+                    if not res.get("idempotent"):
+                        finalized_events.append((str(q_uuid), str(u_uuid), res))
+
+        if finalized_events:
+            try:
+                from app.websocket.assessment_ws import assessment_hub
+                for q_str, u_str, res in finalized_events:
+                    await assessment_hub.handle_submit(q_str, u_str, {
+                        "score": res["score"],
+                        "passed": res["passed"],
+                        "percentage": res["percentage"],
+                        "submission_reason": res["submissionReason"],
+                        "candidate_status": res["candidateStatus"],
+                    })
+            except Exception:
+                pass
+
+        return [res for _, _, res in finalized_events]
+
+    @classmethod
+    async def record_student_heartbeat(cls, ctx: ScopeContext, quiz_id: str) -> dict[str, Any]:
+        q_uuid = _safe_uuid(quiz_id)
+        u_uuid = _safe_uuid(ctx.user_id)
+        if not q_uuid:
+            raise NotFound("Assessment not found")
+
+        server_now = datetime.now(timezone.utc)
+        async with get_pg_connection() as conn:
+            quiz = await conn.fetchrow("SELECT duration_minutes, timing_mode, settings FROM quizzes WHERE id = $1", q_uuid)
+            att = await conn.fetchrow(
+                """
+                SELECT id, status, created_at, abandonment_timeout_at, grace_deadline_at, remaining_seconds, candidate_status
+                FROM quiz_attempts
+                WHERE quiz_id = $1 AND student_user_id = $2
+                  AND COALESCE(LOWER(status), '') <> 'superseded'
+                ORDER BY (CASE WHEN status = 'in_progress' THEN 0 ELSE 1 END), created_at DESC
+                LIMIT 1
+                """,
+                q_uuid, u_uuid
+            )
+            if not att:
+                return {"active": False, "remainingSeconds": (quiz["duration_minutes"] if quiz else 30) * 60}
+
+            if att["status"] == "completed":
+                return {"active": False, "status": "completed", "candidateStatus": att["candidate_status"] or "COMPLETED", "remainingSeconds": 0}
+
+            if att["grace_deadline_at"] and server_now >= as_utc(att["grace_deadline_at"]):
+                await conn.close()
+                await cls.sweep_expired_grace_deadlines(str(q_uuid))
+                return {"active": False, "status": "completed", "candidateStatus": "AUTO_SUBMITTED", "remainingSeconds": 0}
+
+            if att["abandonment_timeout_at"] and server_now > as_utc(att["abandonment_timeout_at"]):
+                await conn.close()
+                return await cls.handle_abandonment_timeout(ctx, quiz_id)
+
+            duration_mins = int((quiz["duration_minutes"] if quiz else 30) or 30)
+            elapsed = (server_now - as_utc(att["created_at"])).total_seconds()
+            rem = max(0, int((duration_mins * 60) - elapsed))
+
+            if rem <= 0:
+                await conn.close()
+                return await cls.submit_quiz_attempt(ctx=ctx, quiz_id=quiz_id, answers=None, submission_reason="TIMER_EXPIRED")
+
+            await conn.execute(
+                """
+                UPDATE quiz_attempts
+                SET last_heartbeat_at = NOW(),
+                    remaining_seconds = $2,
+                    connection_lost_at = NULL,
+                    grace_deadline_at = NULL,
+                    candidate_status = CASE
+                        WHEN UPPER(COALESCE(candidate_status, '')) IN ('ABANDONMENT_WARNING', 'OFFLINE_SYNC_PENDING') THEN candidate_status
+                        ELSE 'IN_PROGRESS'
+                    END
+                WHERE id = $1
+                """,
+                att["id"], rem
+            )
+
+        return {
+            "active": True,
+            "remainingSeconds": rem,
+            "candidateStatus": att["candidate_status"] or "IN_PROGRESS",
+            "serverTime": server_now.isoformat(),
+        }
+
+    @classmethod
+    async def submit_quiz_feedback(
+        cls,
+        ctx: ScopeContext,
+        quiz_id: str,
+        attempt_id: str,
+        overall_rating: int,
+        difficulty: str,
+        question_quality_rating: int,
+        time_management: str,
+        written_feedback: str | None = None,
+    ) -> dict[str, Any]:
+        """Submits consolidated post-quiz feedback from a student for a valid completed attempt."""
+        u_uuid = _safe_uuid(ctx.user_id)
+        q_uuid = _safe_uuid(quiz_id)
+        att_uuid = _safe_uuid(attempt_id)
+        if not u_uuid:
+            raise ScopeForbidden("Authentication required to submit feedback")
+        if not q_uuid:
+            raise NotFound("Quiz not found")
+        if not att_uuid:
+            raise ValidationError("Valid attempt ID is required")
+
+        # Validate rating and enum bounds
+        if overall_rating < 1 or overall_rating > 5:
+            raise ValidationError("Overall rating must be between 1 and 5")
+        if difficulty not in ("Easy", "Moderate", "Difficult"):
+            raise ValidationError("Difficulty must be 'Easy', 'Moderate', or 'Difficult'")
+        if question_quality_rating < 1 or question_quality_rating > 5:
+            raise ValidationError("Question quality rating must be between 1 and 5")
+        if time_management not in ("Sufficient", "Insufficient"):
+            raise ValidationError("Time management must be 'Sufficient' or 'Insufficient'")
+        if written_feedback and len(written_feedback) > 2000:
+            raise ValidationError("Written feedback must not exceed 2000 characters")
+
+        async with get_pg_connection() as conn:
+            # 1. Verify attempt exists, belongs to this student and quiz, and is completed/submitted
+            att = await conn.fetchrow(
+                """
+                SELECT id, quiz_id, student_user_id, status, candidate_status, completed_at, institution_id
+                FROM quiz_attempts
+                WHERE id = $1 AND quiz_id = $2
+                """,
+                att_uuid, q_uuid
+            )
+            if not att:
+                raise NotFound("Assessment attempt not found for this quiz")
+            if str(att["student_user_id"]) != str(u_uuid):
+                raise ScopeForbidden("You are not authorized to submit feedback for another student's attempt")
+
+            # Check completion status
+            status = (att["status"] or "").lower()
+            candidate_status = (att["candidate_status"] or "").upper()
+            is_completed = (
+                status in ("completed", "submitted", "abandonment_timeout", "expired", "auto_submitted")
+                or candidate_status in ("SUBMITTED", "COMPLETED", "OFFLINE_SUBMITTED", "EXPIRED", "ABANDONMENT_TIMEOUT", "AUTO_SUBMITTED")
+                or att["completed_at"] is not None
+            )
+            if not is_completed:
+                raise BusinessRuleViolation("Feedback can only be submitted after completing the assessment")
+
+            # 2. Check for duplicate submission
+            existing = await conn.fetchrow(
+                "SELECT id, created_at FROM quiz_feedback WHERE attempt_id = $1",
+                att_uuid
+            )
+            if existing:
+                raise Conflict("Feedback has already been submitted for this assessment attempt")
+
+            # 3. Resolve tenant/institution ID
+            quiz_row = await conn.fetchrow("SELECT institution_id FROM quizzes WHERE id = $1", q_uuid)
+            inst_id = att["institution_id"] or (quiz_row["institution_id"] if quiz_row else None) or _safe_uuid(ctx.college_id)
+            if not inst_id:
+                inst_id = u_uuid
+
+            fb_id = uuid.uuid4()
+            clean_written = written_feedback.strip() if written_feedback else None
+
+            await conn.execute(
+                """
+                INSERT INTO quiz_feedback (
+                    id, tenant_id, institution_id, quiz_id, attempt_id, student_user_id,
+                    overall_rating, difficulty, question_quality_rating, time_management,
+                    written_feedback, created_at, updated_at
+                ) VALUES (
+                    $1, $2, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW()
+                )
+                """,
+                fb_id, inst_id, q_uuid, att_uuid, u_uuid,
+                overall_rating, difficulty, question_quality_rating, time_management, clean_written
+            )
+
+        return {
+            "id": str(fb_id),
+            "quizId": str(q_uuid),
+            "attemptId": str(att_uuid),
+            "studentUserId": str(u_uuid),
+            "overallRating": overall_rating,
+            "difficulty": difficulty,
+            "questionQualityRating": question_quality_rating,
+            "timeManagement": time_management,
+            "writtenFeedback": clean_written,
+            "submittedAt": _now().isoformat(),
+        }
+
+    @classmethod
+    async def get_student_quiz_feedback(
+        cls,
+        ctx: ScopeContext,
+        quiz_id: str,
+        attempt_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Retrieves existing feedback submitted by the logged-in student for a given quiz/attempt."""
+        u_uuid = _safe_uuid(ctx.user_id)
+        q_uuid = _safe_uuid(quiz_id)
+        att_uuid = _safe_uuid(attempt_id) if attempt_id else None
+        if not u_uuid or not q_uuid:
+            return None
+
+        async with get_pg_connection() as conn:
+            if att_uuid:
+                row = await conn.fetchrow(
+                    """
+                    SELECT id, quiz_id, attempt_id, student_user_id, overall_rating, difficulty,
+                           question_quality_rating, time_management, written_feedback, created_at
+                    FROM quiz_feedback
+                    WHERE quiz_id = $1 AND attempt_id = $2 AND student_user_id = $3
+                    """,
+                    q_uuid, att_uuid, u_uuid
+                )
+            else:
+                row = await conn.fetchrow(
+                    """
+                    SELECT id, quiz_id, attempt_id, student_user_id, overall_rating, difficulty,
+                           question_quality_rating, time_management, written_feedback, created_at
+                    FROM quiz_feedback
+                    WHERE quiz_id = $1 AND student_user_id = $2
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    q_uuid, u_uuid
+                )
+
+            if not row:
+                return None
+
+            return {
+                "id": str(row["id"]),
+                "quizId": str(row["quiz_id"]),
+                "attemptId": str(row["attempt_id"]),
+                "studentUserId": str(row["student_user_id"]),
+                "overallRating": int(row["overall_rating"]),
+                "difficulty": row["difficulty"],
+                "questionQualityRating": int(row["question_quality_rating"]),
+                "timeManagement": row["time_management"],
+                "writtenFeedback": row["written_feedback"] or "",
+                "submittedAt": row["created_at"].isoformat() if row["created_at"] else None,
+            }
+
+    @classmethod
+    async def get_trainer_quiz_feedback(
+        cls,
+        ctx: ScopeContext,
+        quiz_id: str,
+        page: int = 1,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """STRICTLY FOR AUTHORIZED TRAINERS. Returns aggregated summary and paginated student feedbacks."""
+        t_uuid = _safe_uuid(ctx.user_id)
+        q_uuid = _safe_uuid(quiz_id)
+        if not q_uuid:
+            raise NotFound("Quiz not found")
+        if not t_uuid:
+            raise ScopeForbidden("Trainer authentication required")
+
+        page = max(1, page)
+        limit = min(100, max(1, limit))
+        offset = (page - 1) * limit
+
+        async with get_pg_connection() as conn:
+            # Verify quiz exists and trainer authorization (batch trainer, quiz creator, or admin)
+            quiz = await conn.fetchrow(
+                """
+                SELECT q.id, q.title, q.quiz_code, q.creator_trainer_id, q.institution_id
+                FROM quizzes q
+                WHERE q.id = $1
+                  AND (
+                    $2 = q.creator_trainer_id
+                    OR $2 IN (SELECT id FROM users WHERE role IN ('ADMIN', 'SUPER_ADMIN'))
+                    OR EXISTS (
+                      SELECT 1 FROM quiz_batch_assignments qba
+                      JOIN batch_trainers bt ON bt.batch_id = qba.batch_id
+                      WHERE qba.quiz_id = q.id AND bt.trainer_user_id = $2 AND (bt.status = 'ACTIVE' OR bt.status IS NULL)
+                    )
+                    OR EXISTS (
+                      SELECT 1 FROM batch_trainers bt
+                      WHERE bt.batch_id = q.batch_id AND bt.trainer_user_id = $2 AND (bt.status = 'ACTIVE' OR bt.status IS NULL)
+                    )
+                  )
+                """,
+                q_uuid, t_uuid
+            )
+            if not quiz:
+                raise ScopeForbidden("You are not authorized to view feedback for this assessment or quiz does not exist")
+
+            # 1. Aggregated Summary
+            summary_row = await conn.fetchrow(
+                """
+                SELECT
+                    COUNT(*) as total_count,
+                    COALESCE(ROUND(AVG(overall_rating)::numeric, 1), 0.0) as avg_overall,
+                    COALESCE(ROUND(AVG(question_quality_rating)::numeric, 1), 0.0) as avg_quality,
+                    COUNT(*) FILTER (WHERE difficulty = 'Easy') as count_easy,
+                    COUNT(*) FILTER (WHERE difficulty = 'Moderate') as count_moderate,
+                    COUNT(*) FILTER (WHERE difficulty = 'Difficult') as count_difficult,
+                    COUNT(*) FILTER (WHERE time_management = 'Sufficient') as count_sufficient,
+                    COUNT(*) FILTER (WHERE time_management = 'Insufficient') as count_insufficient
+                FROM quiz_feedback
+                WHERE quiz_id = $1
+                """,
+                q_uuid
+            )
+
+            total_submissions = int(summary_row["total_count"] or 0)
+            avg_overall = float(summary_row["avg_overall"] or 0.0)
+            avg_quality = float(summary_row["avg_quality"] or 0.0)
+            easy_count = int(summary_row["count_easy"] or 0)
+            mod_count = int(summary_row["count_moderate"] or 0)
+            diff_count = int(summary_row["count_difficult"] or 0)
+            suff_count = int(summary_row["count_sufficient"] or 0)
+            insuff_count = int(summary_row["count_insufficient"] or 0)
+
+            # 2. Paginated rows
+            rows = await conn.fetch(
+                """
+                SELECT qf.id, qf.attempt_id, qf.student_user_id, qf.overall_rating, qf.difficulty,
+                       qf.question_quality_rating, qf.time_management, qf.written_feedback, qf.created_at,
+                       u.name as student_name, u.email as student_email,
+                       sp.roll_number
+                FROM quiz_feedback qf
+                JOIN users u ON u.id = qf.student_user_id
+                LEFT JOIN student_profiles sp ON sp.user_id = qf.student_user_id
+                WHERE qf.quiz_id = $1
+                ORDER BY qf.created_at DESC
+                LIMIT $2 OFFSET $3
+                """,
+                q_uuid, limit, offset
+            )
+
+            items = []
+            for r in rows:
+                items.append({
+                    "id": str(r["id"]),
+                    "attemptId": str(r["attempt_id"]),
+                    "studentUserId": str(r["student_user_id"]),
+                    "studentName": r["student_name"] or "Student",
+                    "studentEmail": r["student_email"] or "—",
+                    "rollNumber": r["roll_number"] or "—",
+                    "overallRating": int(r["overall_rating"]),
+                    "difficulty": r["difficulty"],
+                    "questionQualityRating": int(r["question_quality_rating"]),
+                    "timeManagement": r["time_management"],
+                    "writtenFeedback": r["written_feedback"] or "",
+                    "submittedAt": r["created_at"].isoformat() if r["created_at"] else None,
+                })
+
+            total_pages = (total_submissions + limit - 1) // limit if total_submissions > 0 else 1
+
+            return {
+                "quizId": str(quiz["id"]),
+                "quizTitle": quiz["title"],
+                "quizCode": quiz["quiz_code"],
+                "summary": {
+                    "totalSubmissions": total_submissions,
+                    "averageOverallRating": avg_overall,
+                    "averageQuestionQualityRating": avg_quality,
+                    "difficultyDistribution": {
+                        "Easy": easy_count,
+                        "Moderate": mod_count,
+                        "Difficult": diff_count,
+                    },
+                    "timeDistribution": {
+                        "Sufficient": suff_count,
+                        "Insufficient": insuff_count,
+                    },
+                },
+                "items": items,
+                "pagination": {
+                    "page": page,
+                    "limit": limit,
+                    "total": total_submissions,
+                    "totalPages": total_pages,
+                },
+            }
 
 
 class AssignmentRepository:

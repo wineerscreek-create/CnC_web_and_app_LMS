@@ -3,9 +3,20 @@ from __future__ import annotations
 
 from functools import lru_cache
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def normalize_postgres_url(url: str | None) -> str | None:
+    """Normalize Render/PaaS postgres:// scheme to postgresql:// without altering hostname or credentials."""
+    if not url or not isinstance(url, str):
+        return url
+    cleaned = url.strip()
+    if cleaned.startswith("postgres://"):
+        return "postgresql://" + cleaned[len("postgres://"):]
+    return cleaned
 
 
 class Settings(BaseSettings):
@@ -49,6 +60,11 @@ class Settings(BaseSettings):
     USE_POSTGRES: bool = True
     PG_POOL_MIN_SIZE: int = 5
     PG_POOL_MAX_SIZE: int = 20
+
+    @field_validator("DATABASE_URL", "MIGRATION_DATABASE_URL", mode="before")
+    @classmethod
+    def _normalize_pg_urls(cls, v: Any) -> Any:
+        return normalize_postgres_url(v) if isinstance(v, str) else v
 
     # ---------- MongoDB ----------
     MONGODB_URL: str = "mongodb://localhost:27017"
@@ -110,6 +126,7 @@ class Settings(BaseSettings):
 
     # ---------- email ----------
     EMAIL_VERIFICATION_ENABLED: bool = True
+    LOGIN_EMAIL_OTP_ENABLED: bool = False  # Feature flag: when False, skips login-time email OTP gate
     EMAIL_PROVIDER: Literal["console", "smtp", "nodemailer"] = "console"
     SMTP_HOST: str | None = None
     SMTP_PORT: int = 587
@@ -172,12 +189,24 @@ class Settings(BaseSettings):
         if not self.is_production:
             return
         problems: list[str] = []
-        if not self.DATABASE_URL or "postgresql" not in self.DATABASE_URL:
-            problems.append("DATABASE_URL must be a valid PostgreSQL connection string in production")
-        if not self.MIGRATION_DATABASE_URL or "postgresql" not in self.MIGRATION_DATABASE_URL:
-            problems.append("MIGRATION_DATABASE_URL must be configured as a valid PostgreSQL connection string in production")
-        elif self.MIGRATION_DATABASE_URL == self.DATABASE_URL:
+        rt_url = normalize_postgres_url(self.DATABASE_URL) or ""
+        mig_url = normalize_postgres_url(self.MIGRATION_DATABASE_URL) or ""
+        rt_parsed = urlparse(rt_url) if rt_url else None
+        mig_parsed = urlparse(mig_url) if mig_url else None
+
+        if not rt_url or "postgresql" not in rt_url or not rt_parsed or not rt_parsed.hostname or not rt_parsed.path.lstrip("/"):
+            problems.append("DATABASE_URL must be a valid PostgreSQL connection string with host and database in production")
+        if not mig_url or "postgresql" not in mig_url or not mig_parsed or not mig_parsed.hostname or not mig_parsed.path.lstrip("/"):
+            problems.append("MIGRATION_DATABASE_URL must be configured as a valid PostgreSQL connection string with host and database in production")
+        elif mig_url == rt_url:
             problems.append("MIGRATION_DATABASE_URL must not be identical to DATABASE_URL in production (least-privilege role separation required)")
+        elif rt_parsed and mig_parsed:
+            if rt_parsed.username and mig_parsed.username and rt_parsed.username == mig_parsed.username:
+                problems.append("MIGRATION_DATABASE_URL must use a separate PostgreSQL role from DATABASE_URL in production")
+            if rt_parsed.path.lstrip("/") != mig_parsed.path.lstrip("/"):
+                problems.append("MIGRATION_DATABASE_URL and DATABASE_URL must target the same PostgreSQL database in production")
+            if rt_parsed.hostname != mig_parsed.hostname:
+                problems.append("MIGRATION_DATABASE_URL and DATABASE_URL must target the same PostgreSQL host in production")
         if self.USE_INMEMORY_DB:
             problems.append("USE_INMEMORY_DB must be false in production")
         if self.USE_FAKE_REDIS:

@@ -32,25 +32,28 @@ class EvaluationRepository:
             eedi_dec = Decimal(str(round(eedi_score, 2))) if eedi_score is not None else None
             emp_dec = Decimal(str(round(employment_score, 2))) if employment_score is not None else None
 
+            next_ver = await conn.fetchval(
+                """
+                SELECT COALESCE(MAX(version_number), 0) + 1
+                FROM eedi_evaluations
+                WHERE participant_user_id = $1 AND course_id = $2 AND semester = $3
+                """,
+                UUID(str(participant_id)),
+                UUID(str(course_id)),
+                semester,
+            )
             eval_row = await conn.fetchrow(
                 """
                 INSERT INTO eedi_evaluations (
                     participant_user_id, trainer_user_id, institution_id, department_id,
-                    course_id, semester, status, eedi_score, employment_score,
-                    strengths, weaknesses, improvements, trainer_notes, submitted_at
+                    course_id, semester, status, evaluation_state, is_locked, version_number,
+                    calculation_version, eedi_score, employment_score,
+                    strengths, weaknesses, improvements, trainer_notes, submitted_at, locked_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, 'COMPLETED', $7, $8, $9, $10, $11, $12, NOW())
-                ON CONFLICT (participant_user_id, course_id, semester)
-                DO UPDATE SET
-                    trainer_user_id = EXCLUDED.trainer_user_id,
-                    status = 'COMPLETED',
-                    eedi_score = EXCLUDED.eedi_score,
-                    employment_score = EXCLUDED.employment_score,
-                    strengths = EXCLUDED.strengths,
-                    weaknesses = EXCLUDED.weaknesses,
-                    improvements = EXCLUDED.improvements,
-                    trainer_notes = EXCLUDED.trainer_notes,
-                    submitted_at = NOW()
+                VALUES (
+                    $1, $2, $3, $4, $5, $6, 'COMPLETED', 'LOCKED', TRUE, $13,
+                    'eedi-v1', $7, $8, $9, $10, $11, $12, NOW(), NOW()
+                )
                 RETURNING id, participant_user_id, trainer_user_id, institution_id, department_id,
                           course_id, semester, status, eedi_score, employment_score,
                           strengths, weaknesses, improvements, trainer_notes, submitted_at, created_at
@@ -66,6 +69,7 @@ class EvaluationRepository:
                 strengths,
                 weaknesses, improvements,
                 trainer_notes,
+                int(next_ver or 1),
             )
             eval_id = eval_row["id"]
 

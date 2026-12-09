@@ -3,6 +3,7 @@
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowRight,
   CheckCircle2,
   Clock,
   Send,
@@ -14,6 +15,18 @@ import {
   Maximize2,
   Save,
   Bookmark,
+  RefreshCw,
+  Wifi,
+  WifiOff,
+  Camera,
+  CameraOff,
+  AlertCircle,
+  Check,
+  Lock,
+  Circle,
+  Edit3,
+  ListOrdered,
+  X,
 } from 'lucide-react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
@@ -34,7 +47,9 @@ import { useAppSelector } from '@/store';
 import { offlineDB, isAuthorizationValid } from '@/lib/offline/db';
 import { syncEngine } from '@/lib/offline/syncEngine';
 import { CameraFeed } from '@/components/quiz/CameraFeed';
+import { QuizFeedbackForm } from '@/components/quiz/QuizFeedbackForm';
 import { useAntiCheat } from '@/hooks/useAntiCheat';
+import { useExamTabLock } from '@/hooks/useExamTabLock';
 import { getAssessmentWsUrl } from '@/lib/quiz/ws';
 
 interface QuestionOption {
@@ -123,7 +138,31 @@ export default function AssessmentAttemptPage() {
   const [serverTimeOffset, setServerTimeOffset] = React.useState<number>(0);
   const [lockedQuestions, setLockedQuestions] = React.useState<Record<string, boolean>>({});
 
+  // Assessment Engine Preflight & Verification State
+  const [cameraState, setCameraState] = React.useState<'INITIALIZING' | 'READY' | 'PERMISSION_DENIED' | 'UNAVAILABLE'>('INITIALIZING');
+  const [preflightReady, setPreflightReady] = React.useState<boolean>(false);
+  const [preflightChecking, setPreflightChecking] = React.useState<boolean>(true);
+  const [browserCompatible, setBrowserCompatible] = React.useState<boolean>(true);
+  const [networkLatencyMs, setNetworkLatencyMs] = React.useState<number | null>(null);
+
+  // Abandonment Detection State (20-second Grace Period)
+  const [abandonmentWarning, setAbandonmentWarning] = React.useState<boolean>(false);
+  const [abandonmentCountdown, setAbandonmentCountdown] = React.useState<number>(20);
+  const abandonmentTimerRef = React.useRef<NodeJS.Timeout | null>(null);
+
+  // Collapsible Question Sidebar State (Hidden by default)
+  const [isSidebarOpen, setIsSidebarOpen] = React.useState<boolean>(false);
+
+  // Debounced Autosave State, Durable Queue & Monotonic Versioning
+  const [saveStatus, setSaveStatus] = React.useState<'saved' | 'saving' | 'unsaved' | 'error' | 'offline_saved'>('saved');
+  const versionRef = React.useRef<number>(0);
+  const debouncedSaveTimerRef = React.useRef<NodeJS.Timeout | null>(null);
+  const pendingSavesQueueRef = React.useRef<Record<string, { answer: any; version: number; lock?: boolean }>>({});
+
   const socketRef = React.useRef<WebSocket | null>(null);
+  const reconnectTimerRef = React.useRef<NodeJS.Timeout | null>(null);
+  const reconnectAttemptsRef = React.useRef<number>(0);
+  const isUnmountedRef = React.useRef<boolean>(false);
   const submittedRef = React.useRef<boolean>(false);
   const isSubmittingRef = React.useRef<boolean>(false);
   const activeTimerRef = React.useRef<NodeJS.Timeout | null>(null);
@@ -135,11 +174,21 @@ export default function AssessmentAttemptPage() {
   const questionPhaseRef = React.useRef<'answering' | 'revealing'>('answering');
   const revealCountdownRef = React.useRef<number>(0);
   const submitAssessmentRef = React.useRef<(reason?: string) => Promise<void>>(() => Promise.resolve());
+  const offlineAttemptIdRef = React.useRef<string>(
+    typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `offline_${Date.now()}`
+  );
 
   const quiz = query.data || offlineQuiz;
   const questions: AssessmentQuestion[] = React.useMemo(() => quiz?.questions ?? [], [quiz?.questions]);
   const currentQuestion = questions[currentIndex];
-  const alreadyDone = Boolean(quiz?.alreadyAttempted || quiz?.attempt);
+  const alreadyDone = Boolean(quiz?.alreadyAttempted || (quiz?.attempt && quiz?.attempt?.completedAt));
+  const canResume = Boolean(quiz?.canResume || (query.data?.hasStarted && !alreadyDone));
+
+  // Enforce single-tab execution via Web Locks API
+  useExamTabLock({
+    quizId: params.quizId,
+    enabled: started && !submitting && !alreadyDone && !result,
+  });
   const configuredMinutes = Number(quiz?.durationMinutes || 30);
   const totalExamSeconds = configuredMinutes * 60;
   const settings = quiz?.settings ?? {};
@@ -182,10 +231,33 @@ export default function AssessmentAttemptPage() {
   const allowPrevious = false;
   const allowModification = false;
 
-  // Connect to native FastAPI WebSocket Hub
+  // Connect to native FastAPI WebSocket Hub with Single Active Connection & Backoff Protection
   const connectAssessmentSocket = React.useCallback(
     (token: string) => {
       if (typeof window === 'undefined') return;
+      if (isUnmountedRef.current || submittedRef.current || alreadyDone) return;
+
+      // Ensure no duplicate connections: if currently open or connecting, reuse it
+      if (
+        socketRef.current &&
+        (socketRef.current.readyState === WebSocket.OPEN ||
+          socketRef.current.readyState === WebSocket.CONNECTING)
+      ) {
+        return;
+      }
+
+      // Clean up previous socket if in closed or closing state
+      if (socketRef.current) {
+        try {
+          socketRef.current.close();
+        } catch {}
+        socketRef.current = null;
+      }
+
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
 
       const wsUrl = getAssessmentWsUrl(params.quizId);
 
@@ -194,7 +266,10 @@ export default function AssessmentAttemptPage() {
         socketRef.current = ws;
 
         ws.onopen = () => {
-          ws.send(JSON.stringify({ type: 'auth', token }));
+          reconnectAttemptsRef.current = 0;
+          try {
+            ws.send(JSON.stringify({ type: 'auth', token }));
+          } catch {}
         };
 
         ws.onmessage = (event) => {
@@ -214,21 +289,40 @@ export default function AssessmentAttemptPage() {
         ws.onerror = (err) => {
           console.warn('Assessment WebSocket notice:', err);
         };
+
+        ws.onclose = () => {
+          socketRef.current = null;
+          // Reconnect with controlled exponential backoff if assessment is still active
+          if (
+            !isUnmountedRef.current &&
+            !submittedRef.current &&
+            !alreadyDone &&
+            reconnectAttemptsRef.current < 5
+          ) {
+            const delay = Math.min(10000, 1000 * Math.pow(2, reconnectAttemptsRef.current));
+            reconnectAttemptsRef.current += 1;
+            reconnectTimerRef.current = setTimeout(() => {
+              connectAssessmentSocket(token);
+            }, delay);
+          }
+        };
       } catch (err) {
         console.warn('Failed to establish assessment WebSocket', err);
       }
     },
-    [params.quizId, timingMode]
+    [params.quizId, timingMode, alreadyDone]
   );
 
-  // Initialize launch token and WebSocket
+  // Initialize launch token and WebSocket (only for started or resuming attempts)
   React.useEffect(() => {
-    if (!params.quizId || alreadyDone || result) return;
+    isUnmountedRef.current = false;
+    if (!params.quizId || alreadyDone || result || (!started && !canResume)) return;
 
+    let cancel = false;
     async function initLaunchToken() {
       try {
         const res = await api.post(`/student/assessments/${params.quizId}/launch-token`);
-        if (res.data?.launchToken) {
+        if (!cancel && res.data?.launchToken) {
           setLaunchToken(res.data.launchToken);
           connectAssessmentSocket(res.data.launchToken);
         }
@@ -240,25 +334,69 @@ export default function AssessmentAttemptPage() {
     initLaunchToken();
 
     return () => {
+      cancel = true;
+      isUnmountedRef.current = true;
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
       if (socketRef.current) {
-        socketRef.current.close();
+        try {
+          socketRef.current.close();
+        } catch {}
         socketRef.current = null;
       }
     };
-  }, [params.quizId, alreadyDone, result, connectAssessmentSocket]);
+  }, [params.quizId, alreadyDone, result, started, canResume, connectAssessmentSocket]);
 
-  // Heartbeat every 15 seconds to sync authoritative server timer
+  // Preflight Verification System (Runs before assessment start)
   React.useEffect(() => {
-    if (alreadyDone || result) return;
+    if (alreadyDone || result || started || !params.quizId) return;
+
+    let cancelled = false;
+    async function runPreflight() {
+      setPreflightChecking(true);
+      // 1. Browser check
+      const isCompat = typeof window !== 'undefined' && Boolean(navigator?.mediaDevices?.getUserMedia);
+      setBrowserCompatible(isCompat);
+
+      // 2. Network and session readiness check
+      try {
+        const start = Date.now();
+        await api.post(`/student/assessments/${params.quizId}/preflight-check`);
+        if (!cancelled) {
+          setNetworkLatencyMs(Date.now() - start);
+          setPreflightReady(true);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setPreflightReady(true);
+        }
+      } finally {
+        if (!cancelled) setPreflightChecking(false);
+      }
+    }
+
+    runPreflight();
+    return () => {
+      cancelled = true;
+    };
+  }, [params.quizId, alreadyDone, result, started]);
+
+  // Heartbeat every 15 seconds to sync authoritative server timer and session status
+  React.useEffect(() => {
+    if (alreadyDone || result || !started) return;
 
     const interval = setInterval(() => {
       if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
         socketRef.current.send(JSON.stringify({ event: 'heartbeat', id: Date.now() }));
+      } else if (isOnline && params.quizId) {
+        api.post(`/student/assessments/${params.quizId}/heartbeat`).catch(() => {});
       }
     }, 15000);
 
     return () => clearInterval(interval);
-  }, [alreadyDone, result]);
+  }, [alreadyDone, result, started, isOnline, params.quizId]);
 
   // Keep refs synchronized
   React.useEffect(() => {
@@ -289,6 +427,11 @@ export default function AssessmentAttemptPage() {
             durationMinutes: cached.durationMinutes,
             maxScore: cached.maxScore,
             questions: cached.questions,
+            settings: cached.settings || {},
+            timingMode: cached.timingMode || 'FIXED_TOTAL',
+            instructions: cached.instructions || '',
+            packageSignature: cached.packageSignature || '',
+            isOfflinePackage: true,
             alreadyAttempted: false,
           });
         }
@@ -299,6 +442,20 @@ export default function AssessmentAttemptPage() {
           setAnswers(draft.answers);
           answersRef.current = draft.answers;
           if (draft.elapsedSeconds) setElapsed(draft.elapsedSeconds);
+        }
+      });
+      // Restore offline timer checkpoint if previously started
+      offlineDB.offlineTimerCheckpoints.get(compoundId).then((cp) => {
+        if (cp) {
+          if (cp.attemptId) {
+            offlineAttemptIdRef.current = cp.attemptId;
+          }
+          if (cp.isCompleted) {
+            setRemaining(0);
+          } else if (cp.remainingSeconds != null) {
+            setRemaining(Math.max(0, cp.remainingSeconds));
+            if (cp.elapsedSeconds) setElapsed(cp.elapsedSeconds);
+          }
         }
       });
     }
@@ -387,14 +544,23 @@ export default function AssessmentAttemptPage() {
     [params.quizId]
   );
 
-  // Instant Answer Saving
+  // Debounced Autosave with Monotonic Versioning, Durability and Retries
   const saveCurrentDraft = React.useCallback(
-    async (overrideAnswer?: any, markReview?: boolean) => {
-      if (!currentQuestion) return;
+    async (
+      overrideAnswer?: any,
+      markReview?: boolean,
+      immediate = false,
+      lock = false
+    ): Promise<boolean> => {
+      if (!currentQuestion) return false;
       const qid = currentQuestion.id;
-      const currentAns = overrideAnswer !== undefined ? overrideAnswer : answers[qid];
+      const currentAns = overrideAnswer !== undefined ? overrideAnswer : (answersRef.current[qid] ?? answers[qid]);
 
-      // 1. Update local IndexedDB draft
+      versionRef.current += 1;
+      const currentVersion = versionRef.current;
+      setSaveStatus('saving');
+
+      // 1. Update local IndexedDB draft immediately
       if (user?.id) {
         const compoundId = `${user.id}_${params.quizId}`;
         offlineDB.assessmentDrafts
@@ -402,35 +568,97 @@ export default function AssessmentAttemptPage() {
             id: compoundId,
             userId: user.id,
             quizId: params.quizId,
-            answers: { ...answers, [qid]: currentAns },
+            answers: { ...answersRef.current, [qid]: currentAns },
             elapsedSeconds: elapsed,
             updatedAt: new Date().toISOString(),
           })
           .catch(() => {});
       }
 
-      // 2. Transmit to server if online
-      if (isOnline) {
-        api
-          .post(`/student/assessments/${params.quizId}/draft-answer`, {
+      // Enqueue in durable client-side pending-saves queue
+      pendingSavesQueueRef.current[qid] = { answer: currentAns, version: currentVersion, lock };
+
+      const transmitToServer = async (retryCount = 0): Promise<boolean> => {
+        if (!isOnline) {
+          setSaveStatus('offline_saved');
+          if (lock) {
+            lockedQuestionsRef.current[qid] = true;
+            setLockedQuestions((prev) => ({ ...prev, [qid]: true }));
+          }
+          return true;
+        }
+        try {
+          const res = await api.post(`/student/assessments/${params.quizId}/draft-answer`, {
             questionId: qid,
             answer: currentAns,
+            version: currentVersion,
             markedForReview: markReview !== undefined ? markReview : reviews[qid],
-          })
-          .catch(() => {});
+            timeSpentSeconds: elapsed,
+            clientTimestamp: new Date().toISOString(),
+            lock,
+            action: lock ? 'NEXT_AND_SAVE' : 'DRAFT',
+          });
 
-        // 3. Notify real-time WebSocket of progress
-        if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
-          socketRef.current.send(
-            JSON.stringify({
-              event: 'answer_saved',
-              data: {
-                question_id: qid,
-                current_index: currentIndex,
-              },
-            })
-          );
+          // Successfully persisted on server: remove from pending queue
+          if (pendingSavesQueueRef.current[qid]?.version === currentVersion) {
+            delete pendingSavesQueueRef.current[qid];
+          }
+
+          if (lock || res.data?.isLocked) {
+            lockedQuestionsRef.current[qid] = true;
+            setLockedQuestions((prev) => ({ ...prev, [qid]: true }));
+          }
+
+          // Only mark as saved if a newer version hasn't started saving
+          if (versionRef.current === currentVersion) {
+            setSaveStatus('saved');
+          }
+
+          // Real-time WebSocket progress broadcast
+          if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
+            try {
+              socketRef.current.send(
+                JSON.stringify({
+                  event: 'answer_saved',
+                  data: {
+                    question_id: qid,
+                    current_index: currentIndex,
+                    version: currentVersion,
+                    attempted_count: res.data?.attemptedCount,
+                    is_locked: lock || res.data?.isLocked,
+                  },
+                })
+              );
+            } catch {}
+          }
+          return true;
+        } catch (err: any) {
+          if (retryCount < 2) {
+            const backoffDelay = (retryCount + 1) * 800;
+            await new Promise((r) => setTimeout(r, backoffDelay));
+            return transmitToServer(retryCount + 1);
+          } else {
+            console.warn('Draft answer autosave failed after retries', err);
+            setSaveStatus(isOnline ? 'error' : 'offline_saved');
+            return false;
+          }
         }
+      };
+
+      if (debouncedSaveTimerRef.current) {
+        clearTimeout(debouncedSaveTimerRef.current);
+        debouncedSaveTimerRef.current = null;
+      }
+
+      if (immediate || lock) {
+        return await transmitToServer();
+      } else {
+        return new Promise<boolean>((resolve) => {
+          debouncedSaveTimerRef.current = setTimeout(async () => {
+            const ok = await transmitToServer();
+            resolve(ok);
+          }, 500);
+        });
       }
     },
     [currentQuestion, answers, reviews, elapsed, user?.id, params.quizId, isOnline, currentIndex]
@@ -446,8 +674,8 @@ export default function AssessmentAttemptPage() {
     lockedQuestionsRef.current[curQ.id] = true;
     setLockedQuestions((prev) => ({ ...prev, [curQ.id]: true }));
 
-    // 2. Auto-save current answer (saves whatever is selected, or null)
-    await saveCurrentDraft();
+    // 2. Auto-save current answer immediately
+    await saveCurrentDraft(undefined, undefined, true);
 
     // 3. If on the final question, auto-submit the entire assessment!
     if (currentIndexRef.current >= questions.length - 1) {
@@ -529,7 +757,23 @@ export default function AssessmentAttemptPage() {
             void submitAssessmentRef.current('auto_timeout');
             return 0;
           }
-          return prev - 1;
+          const nextRem = prev - 1;
+          if (user?.id && params.quizId && (nextRem % 5 === 0 || nextRem <= 0)) {
+            void offlineDB.offlineTimerCheckpoints.put({
+              id: `${user.id}_${params.quizId}`,
+              quizId: params.quizId,
+              userId: user.id,
+              attemptId: offlineAttemptIdRef.current,
+              durationMinutes: configuredMinutes,
+              elapsedSeconds: Math.max(0, Math.floor(totalExamSeconds - nextRem)),
+              remainingSeconds: nextRem,
+              lastMonotonicTime: performance.now(),
+              lastWallClock: Date.now(),
+              isCompleted: nextRem <= 0,
+              updatedAt: new Date().toISOString(),
+            });
+          }
+          return nextRem;
         });
       }, 1000);
       return () => clearActiveTimer();
@@ -560,7 +804,7 @@ export default function AssessmentAttemptPage() {
               if (curQ) {
                 lockedQuestionsRef.current[curQ.id] = true;
                 setLockedQuestions((l) => ({ ...l, [curQ.id]: true }));
-                void saveCurrentDraft();
+                void saveCurrentDraft(undefined, undefined, true);
                 void startRevealPhase(curQ.id, Math.max(1, prev - 1));
               }
               return Math.max(1, prev - 1);
@@ -590,32 +834,112 @@ export default function AssessmentAttemptPage() {
     saveCurrentDraft,
   ]);
 
-  // Autosave interval every 5 seconds
+  // Periodic safety autosave interval every 10 seconds
   React.useEffect(() => {
     if (!started || alreadyDone || result || !currentQuestion) return;
     const interval = setInterval(() => {
-      void saveCurrentDraft();
-    }, 5000);
+      void saveCurrentDraft(undefined, undefined, true);
+    }, 10000);
     return () => clearInterval(interval);
   }, [started, alreadyDone, result, currentQuestion, saveCurrentDraft]);
 
+  // Abandonment Warning Trigger (Page visibility hidden or window blur)
+  const handleAbandonmentDetected = React.useCallback(() => {
+    if (!started || submittedRef.current || isSubmittingRef.current || alreadyDone || result) return;
+    if (abandonmentTimerRef.current) return;
+
+    setAbandonmentWarning(true);
+    setAbandonmentCountdown(20);
+
+    // Notify server via REST and WebSocket
+    if (isOnline && params.quizId) {
+      api.post(`/student/assessments/${params.quizId}/abandonment-warning`).catch(() => {});
+    }
+    if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
+      socketRef.current.send(JSON.stringify({ event: 'abandonment_warning', data: { timeout_seconds: 20 } }));
+    }
+
+    abandonmentTimerRef.current = setInterval(() => {
+      setAbandonmentCountdown((prev) => {
+        if (prev <= 1) {
+          if (abandonmentTimerRef.current) {
+            clearInterval(abandonmentTimerRef.current);
+            abandonmentTimerRef.current = null;
+          }
+          setAbandonmentWarning(false);
+          // Auto-submit with authoritative reason ABANDONMENT_TIMEOUT
+          if (isOnline && params.quizId) {
+            api.post(`/student/assessments/${params.quizId}/abandonment-timeout`).catch(() => {});
+          }
+          void submitAssessmentRef.current('ABANDONMENT_TIMEOUT');
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+  }, [started, alreadyDone, result, isOnline, params.quizId]);
+
+  // Abandonment Warning Restoration (Student returns)
+  const handleAbandonmentRestored = React.useCallback(() => {
+    if (abandonmentTimerRef.current) {
+      clearInterval(abandonmentTimerRef.current);
+      abandonmentTimerRef.current = null;
+    }
+    if (abandonmentWarning) {
+      setAbandonmentWarning(false);
+      setAbandonmentCountdown(20);
+      toast.info('Session restored. Please remain on the examination window.');
+
+      // Notify server via REST and WebSocket
+      if (isOnline && params.quizId) {
+        api.post(`/student/assessments/${params.quizId}/abandonment-cancel`).catch(() => {});
+      }
+      if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
+        socketRef.current.send(JSON.stringify({ event: 'abandonment_cancel', data: {} }));
+      }
+    }
+  }, [abandonmentWarning, isOnline, params.quizId]);
+
   // Wire Anti-Cheat Subsystem
-  const { warningCount, isFullscreen, requestFullscreen, exitFullscreen } = useAntiCheat({
+  const { warningCount, isFullscreen, requestFullscreen, exitFullscreen, fullscreenCountdown } = useAntiCheat({
     enabled: started && !submitting && !alreadyDone && !result && Boolean(quiz),
     quizId: params.quizId,
     fullscreenRequired,
     maxWarnings,
     onAutoSubmit: (reason) => submitAssessment(reason),
+    onAbandonmentDetected: handleAbandonmentDetected,
+    onAbandonmentRestored: handleAbandonmentRestored,
   });
 
   // Submission handler
   const submitAssessment = React.useCallback(
-    async (reason = 'student_submitted') => {
+    async (reason = 'STUDENT_MANUAL_SUBMIT') => {
       if (isSubmittingRef.current || submittedRef.current) return;
       isSubmittingRef.current = true;
       submittedRef.current = true;
       clearActiveTimer();
+      if (abandonmentTimerRef.current) {
+        clearInterval(abandonmentTimerRef.current);
+        abandonmentTimerRef.current = null;
+      }
+      setAbandonmentWarning(false);
       setSubmitting(true);
+
+      // Normalize reason to authoritative constants
+      const authoritativeReason =
+        reason === 'WARNING_LIMIT_REACHED' || reason === 'auto_warning_limit'
+          ? 'WARNING_LIMIT_REACHED'
+          : reason === 'FULLSCREEN_EXIT_TIMEOUT' || reason === 'fullscreen_exit_timeout'
+          ? 'FULLSCREEN_EXIT_TIMEOUT'
+          : reason === 'auto_timeout' || reason === 'per_question_final_timeout'
+          ? 'TIMER_EXPIRED'
+          : reason === 'abandonment_timeout' || reason === 'ABANDONMENT_TIMEOUT'
+          ? 'ABANDONMENT_TIMEOUT'
+          : reason === 'forced_by_admin'
+          ? 'TRAINER_END_ASSESSMENT'
+          : reason === 'exam_completed' || reason === 'student_submitted'
+          ? 'STUDENT_MANUAL_SUBMIT'
+          : reason;
 
       const deviceId =
         typeof window !== 'undefined'
@@ -627,12 +951,16 @@ export default function AssessmentAttemptPage() {
             })()
           : undefined;
 
+      // Durable merge: local state + answersRef + all pending unsaved entries
       const curAnswers = { ...answers, ...answersRef.current };
+      Object.keys(pendingSavesQueueRef.current).forEach((k) => {
+        curAnswers[k] = pendingSavesQueueRef.current[k].answer;
+      });
 
       // Handle offline submission
       if (!isOnline) {
         try {
-          const attemptId = crypto.randomUUID();
+          const attemptId = offlineAttemptIdRef.current;
           await syncEngine.recordAssessmentAttemptLocally({
             attemptId,
             quizId: params.quizId,
@@ -643,7 +971,7 @@ export default function AssessmentAttemptPage() {
             institutionId: user?.institutionId || null,
             batchId: null,
           });
-          setResult({ score: 'Pending Sync', offline: true, percentage: 0, passed: true });
+          setResult({ score: 'Pending Sync', offline: true, percentage: 0, passed: true, attemptId });
           toast.success('Assessment attempt saved offline. It will synchronize automatically when online.');
         } catch (err: any) {
           toast.error(err?.message || 'Failed to save offline attempt.');
@@ -675,10 +1003,12 @@ export default function AssessmentAttemptPage() {
           answers: formattedAnswers,
           durationSeconds: elapsed,
           deviceId,
-          warnings: [],
+          submissionReason: authoritativeReason,
         });
 
         setResult(response.data);
+        const confirmedAttempted = response.data?.attemptedCount ?? response.data?.serverConfirmedAnswerCount ?? Object.keys(curAnswers).length;
+        toast.success(`Assessment submitted! Attempted: ${confirmedAttempted}/${questions.length} · Score: ${response.data.score}/${response.data.maxScore ?? 100}`);
         toast.success(`Assessment submitted! Score: ${response.data.score}/${response.data.maxScore ?? 100}`);
 
         // Notify socket
@@ -687,7 +1017,7 @@ export default function AssessmentAttemptPage() {
             JSON.stringify({
               event: 'submit',
               data: {
-                reason,
+                reason: authoritativeReason,
                 score: response.data.score,
                 passed: response.data.passed,
               },
@@ -700,8 +1030,8 @@ export default function AssessmentAttemptPage() {
           await offlineDB.assessmentDrafts.delete(`${user.id}_${params.quizId}`);
         }
       } catch (err: any) {
-        if (err?.status === 0 || err?.code === 'NETWORK_ERROR') {
-          const attemptId = crypto.randomUUID();
+        if (err?.status === 0 || err?.code === 'NETWORK_ERROR' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+          const attemptId = offlineAttemptIdRef.current;
           await syncEngine.recordAssessmentAttemptLocally({
             attemptId,
             quizId: params.quizId,
@@ -712,7 +1042,7 @@ export default function AssessmentAttemptPage() {
             institutionId: user?.institutionId || null,
             batchId: null,
           });
-          setResult({ score: 'Pending Sync', offline: true, percentage: 0, passed: true });
+          setResult({ score: 'Pending Sync', offline: true, percentage: 0, passed: true, attemptId });
           toast.success('Connection interrupted. Assessment attempt queued in outbox for automatic sync.');
         } else {
           toast.error((err as ApiError).message || 'Submission failed');
@@ -727,9 +1057,9 @@ export default function AssessmentAttemptPage() {
   );
   submitAssessmentRef.current = submitAssessment;
 
-  // Relay Camera Snapshots over WebSocket
+  // Relay Camera Snapshots over WebSocket or buffer locally in IndexedDB
   const handleCameraSnapshot = React.useCallback(
-    (base64Frame: string) => {
+    async (base64Frame: string) => {
       if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
         socketRef.current.send(
           JSON.stringify({
@@ -740,9 +1070,24 @@ export default function AssessmentAttemptPage() {
             },
           })
         );
+      } else if (params.quizId && user?.id) {
+        try {
+          await offlineDB.offlineSnapshots.put({
+            id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `snap_${Date.now()}`,
+            attemptId: offlineAttemptIdRef.current,
+            quizId: params.quizId,
+            userId: user.id,
+            imageData: base64Frame,
+            eventType: 'PERIODIC',
+            timestamp: new Date().toISOString(),
+            synced: false,
+          });
+        } catch (e) {
+          console.warn('Failed to buffer offline snapshot:', e);
+        }
       }
     },
-    []
+    [params.quizId, user?.id]
   );
 
   // Start Assessment handler: Enters Fullscreen & registers attempt
@@ -752,6 +1097,10 @@ export default function AssessmentAttemptPage() {
     }
     try {
       const res = await api.post(`/student/assessments/${params.quizId}/start`);
+      if (res.data?.answers && typeof res.data.answers === 'object') {
+        setAnswers((prev) => ({ ...res.data.answers, ...prev }));
+        answersRef.current = { ...res.data.answers, ...answersRef.current };
+      }
       if (res.data?.timingState) {
         const ts = res.data.timingState;
         const sOffset = ts.server_time ? new Date(ts.server_time * 1000).getTime() - Date.now() : 0;
@@ -806,64 +1155,101 @@ export default function AssessmentAttemptPage() {
     questionStartRef.current = Date.now();
   };
 
-  // Navigation actions: Mutually Exclusive per Timing Mode
-  const handleFixedTotalNext = async () => {
-    if (!currentQuestion) return;
-    if (questionPhaseRef.current === 'revealing') return;
+  const isCurrentQuestionLocked = Boolean(
+    currentQuestion && Boolean(lockedQuestions[currentQuestion.id])
+  );
 
-    const curAns = answersRef.current[currentQuestion.id] ?? answers[currentQuestion.id];
-    const hasSelected = curAns !== undefined && curAns !== null && String(curAns).trim() !== '' && (!Array.isArray(curAns) || curAns.length > 0);
-    if (!hasSelected) {
-      toast.error('Please select an answer before proceeding to the next question');
+  // Examination Navigation System (Previous, Next & Save, Next)
+  const handlePrevious = React.useCallback(async () => {
+    if (currentIndex <= 0 || questionPhase === 'revealing' || submitting) return;
+    // Navigation only: preserve current unsaved answer as local draft in IndexedDB
+    if (!isCurrentQuestionLocked && currentQuestion) {
+      void saveCurrentDraft(undefined, undefined, false, false);
+    }
+    const prevIdx = currentIndex - 1;
+    currentIndexRef.current = prevIdx;
+    setCurrentIndex(prevIdx);
+  }, [currentIndex, questionPhase, submitting, isCurrentQuestionLocked, currentQuestion, saveCurrentDraft]);
+
+  const handleNext = React.useCallback(async () => {
+    if (currentIndex >= questions.length - 1 || questionPhase === 'revealing' || submitting) return;
+    // Navigation only: preserve current answer as editable local draft without locking
+    if (!isCurrentQuestionLocked && currentQuestion) {
+      void saveCurrentDraft(undefined, undefined, false, false);
+    }
+    const nextIdx = currentIndex + 1;
+    currentIndexRef.current = nextIdx;
+    setCurrentIndex(nextIdx);
+    if (timingMode === 'PER_QUESTION') {
+      const nextQ = questions[nextIdx];
+      const nextLimit = Number(nextQ?.time_limit || nextQ?.duration_seconds || settings.question_duration || 30);
+      setQuestionTimeLeft(nextLimit);
+    }
+  }, [currentIndex, questions, questionPhase, submitting, isCurrentQuestionLocked, currentQuestion, saveCurrentDraft, timingMode, settings.question_duration]);
+
+  const handleNextAndSave = React.useCallback(async () => {
+    if (!currentQuestion || questionPhase === 'revealing' || submitting) return;
+
+    // Validate that an answer is present
+    const qid = currentQuestion.id;
+    const curAns = answersRef.current[qid] ?? answers[qid];
+    const hasAnswer =
+      curAns !== undefined &&
+      curAns !== null &&
+      String(curAns).trim() !== '' &&
+      (!Array.isArray(curAns) || curAns.length > 0);
+
+    if (!hasAnswer && !isCurrentQuestionLocked) {
+      toast.error('Please select or enter an answer before using Next & Save.');
       return;
     }
-    // Lock current question permanently
-    lockedQuestionsRef.current[currentQuestion.id] = true;
-    setLockedQuestions((prev) => ({ ...prev, [currentQuestion.id]: true }));
-    // Save answer immediately
-    await saveCurrentDraft();
 
-    if (answerRevealDuration > 0) {
-      await startRevealPhase(currentQuestion.id, answerRevealDuration);
-    } else {
+    setSubmitting(true);
+    try {
+      // Permanent answer submission action: commit and lock on backend
+      const savedOk = await saveCurrentDraft(undefined, undefined, true, true);
+
+      if (!savedOk) {
+        toast.error('Save failed. Your answer is preserved locally. Please click retry.');
+        return;
+      }
+
+      toast.success('Question permanently saved and locked.');
+
+      if (answerRevealDuration > 0) {
+        await startRevealPhase(currentQuestion.id, answerRevealDuration);
+        return;
+      }
+
       if (currentIndex < questions.length - 1) {
         const nextIdx = currentIndex + 1;
         currentIndexRef.current = nextIdx;
         setCurrentIndex(nextIdx);
+        if (timingMode === 'PER_QUESTION') {
+          const nextQ = questions[nextIdx];
+          const nextLimit = Number(nextQ?.time_limit || nextQ?.duration_seconds || settings.question_duration || 30);
+          setQuestionTimeLeft(nextLimit);
+        }
       } else {
         setConfirmOpen(true);
       }
+    } finally {
+      setSubmitting(false);
     }
-  };
-
-  const handlePerQuestionNext = async () => {
-    if (!currentQuestion) return;
-    if (questionPhaseRef.current === 'revealing') return;
-
-    // Lock current question permanently
-    lockedQuestionsRef.current[currentQuestion.id] = true;
-    setLockedQuestions((prev) => ({ ...prev, [currentQuestion.id]: true }));
-    // Save answer immediately
-    await saveCurrentDraft();
-
-    if (answerRevealDuration > 0) {
-      await startRevealPhase(currentQuestion.id, answerRevealDuration);
-    } else {
-      if (currentIndex < questions.length - 1) {
-        const nextIdx = currentIndex + 1;
-        currentIndexRef.current = nextIdx;
-        setCurrentIndex(nextIdx);
-        const nextQ = questions[nextIdx];
-        const nextLimit = Number(nextQ?.time_limit || nextQ?.duration_seconds || settings.question_duration || 30);
-        setQuestionTimeLeft(nextLimit);
-      } else {
-        clearActiveTimer();
-        void submitAssessmentRef.current('per_question_completed');
-      }
-    }
-  };
-
-  const isCurrentQuestionLocked = Boolean(currentQuestion && lockedQuestions[currentQuestion.id]);
+  }, [
+    currentQuestion,
+    questionPhase,
+    submitting,
+    answers,
+    isCurrentQuestionLocked,
+    saveCurrentDraft,
+    answerRevealDuration,
+    startRevealPhase,
+    currentIndex,
+    questions,
+    timingMode,
+    settings.question_duration,
+  ]);
 
   // Option selection logic
   const handleOptionSelect = (optionId: string) => {
@@ -897,6 +1283,7 @@ export default function AssessmentAttemptPage() {
     const qid = currentQuestion.id;
     setAnswers((prev) => ({ ...prev, [qid]: value }));
     answersRef.current = { ...answersRef.current, [qid]: value };
+    void saveCurrentDraft(value, undefined, false);
   };
 
   const effectiveQuery = React.useMemo(() => {
@@ -1046,6 +1433,25 @@ export default function AssessmentAttemptPage() {
                   </p>
                 </CardHeader>
                 <CardBody className="space-y-6 pt-2">
+                  {/* Offline Pending Sync Banner */}
+                  {result?.offline && (
+                    <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-5 text-left space-y-2">
+                      <div className="flex items-center gap-2 text-amber-600 dark:text-amber-400 font-bold text-sm">
+                        <WifiOff className="size-5 shrink-0" />
+                        <span>OFFLINE – SYNC PENDING (Locally Sealed)</span>
+                      </div>
+                      <p className="text-xs sm:text-sm text-foreground/80 leading-relaxed">
+                        Your offline examination has been sealed and securely recorded in your device outbox.
+                        Official grading against the server answer key will occur automatically as soon as this device reconnects to the network.
+                      </p>
+                      {result?.attemptId && (
+                        <p className="text-[11px] font-mono text-muted-foreground pt-1">
+                          Attempt Reference: {result.attemptId}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
                   {/* Score & Performance Category Banner */}
                   <div className="rounded-2xl bg-muted/40 border border-border p-6 text-center space-y-3">
                     <div className="flex flex-col items-center justify-center">
@@ -1111,6 +1517,15 @@ export default function AssessmentAttemptPage() {
                     </div>
                   )}
 
+                  {/* Consolidated Post-Quiz Student Feedback System */}
+                  {Boolean(result?.attemptId || result?.id || data.attempt?.id || data.attemptId) && (
+                    <QuizFeedbackForm
+                      quizId={params.quizId}
+                      attemptId={String(result?.attemptId || result?.id || data.attempt?.id || data.attemptId)}
+                      className="mt-2"
+                    />
+                  )}
+
                   <p className="text-xs text-muted-foreground text-center">
                     Your assessment attempt and anti-cheat proctoring telemetry have been safely recorded on the LMS server.
                   </p>
@@ -1127,73 +1542,136 @@ export default function AssessmentAttemptPage() {
           );
         }
 
-        // SCENARIO 2: Pre-Flight Start Screen (Clean, Focused Entry)
+        // SCENARIO 2: Pre-Assessment Verification Screen (PREPARING -> READY -> IN_PROGRESS)
         if (!started) {
+          const cameraIsReady = !cameraRequired || cameraState === 'READY';
+          const canStart = cameraIsReady && browserCompatible;
+
           return (
             <div className="min-h-screen w-full flex items-center justify-center bg-background p-4 sm:p-6">
               <Card className="max-w-xl w-full shadow-2xl border border-border">
                 <CardHeader className="text-center pb-2">
                   <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-primary/10 text-primary text-xs font-semibold uppercase tracking-wider mb-2 self-center">
-                    Official Examination
+                    Official Examination Preflight
                   </div>
                   <CardTitle className="text-2xl font-bold tracking-tight text-foreground">{data.title}</CardTitle>
                   <CardSubtitle className="mt-1 text-muted-foreground">
                     {questions.length} Questions · {data.durationMinutes} Minutes Allotted · {data.maxScore ?? 100} Marks
                   </CardSubtitle>
                 </CardHeader>
-                <CardBody className="space-y-5 pt-4">
+                <CardBody className="space-y-5 pt-3">
                   {/* Camera verification before entering exam */}
                   {cameraRequired && (
-                    <div className="flex flex-col items-center">
-                      <span className="text-xs font-semibold text-muted-foreground mb-2">
-                        Webcam &amp; Proctoring Verification
-                      </span>
-                      <CameraFeed
-                        required={cameraRequired}
-                        captureSnapshots={false}
-                        quizId={params.quizId}
-                      />
+                    <div className="flex flex-col items-center space-y-2">
+                      <div className="flex items-center justify-between w-full px-1">
+                        <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                          <Camera className="size-4 text-primary" />
+                          Webcam Proctoring Verification
+                        </span>
+                        {cameraState === 'READY' ? (
+                          <Badge tone="success" className="text-[10px]">
+                            <Check className="size-3 mr-1" /> Camera Ready
+                          </Badge>
+                        ) : cameraState === 'PERMISSION_DENIED' ? (
+                          <Badge tone="danger" className="text-[10px]">
+                            <AlertCircle className="size-3 mr-1" /> Permission Denied
+                          </Badge>
+                        ) : cameraState === 'UNAVAILABLE' ? (
+                          <Badge tone="amber" className="text-[10px]">
+                            <CameraOff className="size-3 mr-1" /> Device Unavailable
+                          </Badge>
+                        ) : (
+                          <Badge tone="neutral" className="text-[10px]">
+                            <RefreshCw className="size-3 mr-1 animate-spin" /> Initializing
+                          </Badge>
+                        )}
+                      </div>
+
+                      <div className="w-full flex justify-center">
+                        <CameraFeed
+                          required={cameraRequired}
+                          captureSnapshots={false}
+                          quizId={params.quizId}
+                          onStateChange={setCameraState}
+                        />
+                      </div>
+
+                      {cameraState === 'PERMISSION_DENIED' && (
+                        <div className="w-full rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300 space-y-1">
+                          <p className="font-semibold flex items-center gap-1.5">
+                            <AlertTriangle className="size-4 shrink-0 text-rose-600" />
+                            Camera Access Required
+                          </p>
+                          <p className="text-[11px] leading-relaxed">
+                            Your browser has blocked camera access. Click the camera icon or site settings in your browser address bar to allow permissions, then retry.
+                          </p>
+                        </div>
+                      )}
+
+                      {cameraState === 'UNAVAILABLE' && (
+                        <div className="w-full rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300 space-y-1">
+                          <p className="font-semibold flex items-center gap-1.5">
+                            <AlertTriangle className="size-4 shrink-0 text-amber-600" />
+                            No Camera Detected
+                          </p>
+                          <p className="text-[11px] leading-relaxed">
+                            No functional webcam device was detected. Ensure your camera is plugged in and not in use by another application.
+                          </p>
+                        </div>
+                      )}
                     </div>
                   )}
 
-                  {/* Examination Rules */}
-                  <div className="rounded-xl bg-muted/40 p-4 text-xs space-y-2.5 border border-border/80">
-                    <div className="flex items-center gap-2.5 font-medium text-foreground">
-                      <Maximize2 className="size-4 text-primary shrink-0" />
-                      <span>Dedicated fullscreen mode is required during the examination.</span>
-                    </div>
-                    {timingMode === 'PER_QUESTION' ? (
-                      <div className="flex items-center gap-2.5 font-medium text-amber-600 dark:text-amber-400">
-                        <Clock className="size-4 shrink-0" />
-                        <span>
-                          Per-Question Timing: Each question has an independent timer. Attempted or expired questions lock immediately.
-                        </span>
-                      </div>
-                    ) : (
-                      <div className="flex items-center gap-2.5 font-medium text-primary">
-                        <Clock className="size-4 shrink-0" />
-                        <span>
-                          Fixed Duration: Total {data.durationMinutes} minutes countdown. Previous questions cannot be revisited.
-                        </span>
-                      </div>
-                    )}
-                    <div className="flex items-center gap-2.5 text-muted-foreground">
-                      <AlertTriangle className="size-4 text-amber-500 shrink-0" />
-                      <span>
-                        Exiting fullscreen or switching browser tabs will record proctoring warnings.
+                  {/* Preflight System Checklist */}
+                  <div className="rounded-xl bg-muted/40 p-4 text-xs space-y-2 border border-border/80">
+                    <span className="font-semibold text-foreground block mb-1">Pre-Assessment Verification</span>
+                    <div className="flex items-center justify-between text-muted-foreground">
+                      <span className="flex items-center gap-2">
+                        <CheckCircle2 className={cn('size-3.5', browserCompatible ? 'text-emerald-500' : 'text-rose-500')} />
+                        Browser Compatibility &amp; Fullscreen
                       </span>
+                      <span className="font-medium text-foreground">{browserCompatible ? 'Supported' : 'Unsupported'}</span>
+                    </div>
+                    <div className="flex items-center justify-between text-muted-foreground">
+                      <span className="flex items-center gap-2">
+                        <CheckCircle2 className={cn('size-3.5', isOnline ? 'text-emerald-500' : 'text-amber-500')} />
+                        Network Connectivity
+                      </span>
+                      <span className="font-medium text-foreground">
+                        {isOnline ? (networkLatencyMs ? `${networkLatencyMs}ms Latency` : 'Connected') : 'Offline Ready'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-muted-foreground">
+                      <span className="flex items-center gap-2">
+                        <CheckCircle2 className={cn('size-3.5', preflightReady ? 'text-emerald-500' : 'text-muted-foreground')} />
+                        Session Authorization
+                      </span>
+                      <span className="font-medium text-foreground">{preflightReady ? 'Ready' : 'Verifying...'}</span>
                     </div>
                   </div>
 
-                  <Button
-                    variant="primary"
-                    size="lg"
-                    className="w-full text-base font-semibold py-6 shadow-md"
-                    onClick={handleStartAssessment}
-                  >
-                    <Maximize2 className="mr-2 size-5" />
-                    Start Assessment &amp; Enter Fullscreen
-                  </Button>
+                  {/* Safe Navigation & Start Exam Actions */}
+                  <div className="flex flex-col sm:flex-row gap-3 pt-1">
+                    <Button asChild variant="secondary" size="lg" className="sm:w-1/3">
+                      <Link href="/student/assessments">
+                        <ArrowLeft className="size-4 mr-2" />
+                        Back
+                      </Link>
+                    </Button>
+                    <Button
+                      variant="primary"
+                      size="lg"
+                      className={cn(
+                        "sm:w-2/3 text-base font-semibold py-6 shadow-md",
+                        canResume && "bg-amber-600 hover:bg-amber-700 text-white"
+                      )}
+                      disabled={!canStart}
+                      onClick={handleStartAssessment}
+                    >
+                      <Maximize2 className="mr-2 size-5" />
+                      {canResume ? 'Resume Assessment & Re-enter Fullscreen' : 'Start Assessment & Enter Fullscreen'}
+                    </Button>
+                  </div>
                 </CardBody>
               </Card>
             </div>
@@ -1203,17 +1681,75 @@ export default function AssessmentAttemptPage() {
         // SCENARIO 3: Active Distraction-Free Fullscreen Examination Interface
         return (
           <div className="h-[100dvh] w-full flex flex-col bg-background text-foreground overflow-hidden select-none">
-            {/* Top Examination Bar: Exactly 3 items (Question Indicator, Remaining Timer, Submit Action) */}
-            <header className="h-14 border-b border-border bg-card/95 px-4 sm:px-6 flex items-center justify-between shrink-0 z-30">
-              {/* Left: Question Indicator */}
-              <div className="flex items-center gap-2">
-                <span className="text-sm sm:text-base font-bold text-foreground">
-                  Question {currentIndex + 1} of {questions.length}
+            {/* Fullscreen Exit Warning Modal with Monotonic 10-Second Countdown */}
+            {fullscreenCountdown !== null && fullscreenCountdown >= 0 && (
+              <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md p-4 animate-in fade-in duration-200">
+                <div className="max-w-md w-full rounded-2xl border-2 border-rose-500 bg-card p-6 shadow-2xl text-center space-y-4">
+                  <div className="mx-auto size-16 rounded-full bg-rose-500/15 flex items-center justify-center text-rose-500 animate-pulse">
+                    <Maximize2 className="size-8" />
+                  </div>
+                  <h2 className="text-xl font-bold text-foreground">Fullscreen Required!</h2>
+                  <p className="text-sm text-muted-foreground leading-relaxed">
+                    You have exited fullscreen examination mode. Please re-enter fullscreen immediately or your assessment will be auto-submitted in:
+                  </p>
+                  <div className="text-5xl font-extrabold font-mono text-rose-500">
+                    {fullscreenCountdown}s
+                  </div>
+                  <div className="pt-2">
+                    <Button
+                      variant="primary"
+                      size="lg"
+                      className="w-full bg-rose-600 hover:bg-rose-700 font-bold text-white"
+                      onClick={() => requestFullscreen()}
+                    >
+                      Return to Fullscreen Now
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Examination Abandonment Warning Modal Overlay */}
+            {abandonmentWarning && (
+              <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md p-4 animate-in fade-in duration-200">
+                <div className="max-w-md w-full rounded-2xl border-2 border-rose-500 bg-card p-6 shadow-2xl text-center space-y-4">
+                  <div className="mx-auto size-16 rounded-full bg-rose-500/15 flex items-center justify-center text-rose-500 animate-pulse">
+                    <AlertTriangle className="size-8" />
+                  </div>
+                  <h2 className="text-xl font-bold text-foreground">Examination Abandonment Warning</h2>
+                  <p className="text-sm text-muted-foreground leading-relaxed">
+                    You have left the assessment screen. Your assessment will be automatically submitted in{' '}
+                    <span className="font-mono font-bold text-rose-500 text-xl px-1">{abandonmentCountdown}</span>{' '}
+                    seconds if you do not return.
+                  </p>
+                  <div className="pt-2">
+                    <Button
+                      variant="primary"
+                      size="lg"
+                      className="w-full bg-rose-600 hover:bg-rose-700 font-semibold"
+                      onClick={handleAbandonmentRestored}
+                    >
+                      Return to Examination Now
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Top Examination Bar: Minimal header with compact timer, live status, and question panel trigger */}
+            <header className="h-14 border-b border-border bg-card/95 px-3 sm:px-6 flex items-center justify-between shrink-0 z-30">
+              {/* Left: Question Indicator & Assessment Title */}
+              <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+                <span className="text-xs sm:text-sm font-bold text-foreground shrink-0 font-mono">
+                  Q{currentIndex + 1}/{questions.length}
+                </span>
+                <span className="hidden md:inline-block text-xs font-medium text-muted-foreground truncate max-w-xs">
+                  · {data.title}
                 </span>
                 {warningCount > 0 && (
-                  <Badge tone="danger" className="ml-2 hidden sm:inline-flex">
+                  <Badge tone="danger" className="ml-1 hidden sm:inline-flex text-[10px]">
                     <ShieldAlert className="size-3 mr-1" />
-                    {warningCount}/{maxWarnings} Warnings
+                    {warningCount}/{maxWarnings}
                   </Badge>
                 )}
               </div>
@@ -1223,46 +1759,209 @@ export default function AssessmentAttemptPage() {
                 {timingMode === 'FIXED_TOTAL' ? (
                   <div
                     className={cn(
-                      'flex items-center gap-1.5 px-3 py-1 rounded-lg text-sm sm:text-base font-mono font-bold tracking-wider',
+                      'flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs sm:text-sm font-mono font-bold tracking-wider',
                       remaining < 180
                         ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 animate-pulse'
                         : 'bg-muted/60 text-foreground'
                     )}
                     title="Total Assessment Time Remaining"
                   >
-                    <Clock className="size-4 text-muted-foreground shrink-0" />
+                    <Clock className="size-3.5 text-muted-foreground shrink-0" />
                     <span>{formatExamTimer(remaining)}</span>
                   </div>
                 ) : (
                   <div
                     className={cn(
-                      'flex items-center gap-1.5 px-3 py-1 rounded-lg text-sm sm:text-base font-mono font-bold tracking-wider',
+                      'flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs sm:text-sm font-mono font-bold tracking-wider',
                       questionTimeLeft < 10
                         ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 animate-pulse'
                         : 'bg-muted/60 text-foreground'
                     )}
                     title="Question Time Remaining"
                   >
-                    <Clock className="size-4 text-amber-500 shrink-0" />
-                    <span>Question Time: {formatExamTimer(questionTimeLeft)}</span>
+                    <Clock className="size-3.5 text-amber-500 shrink-0" />
+                    <span>{formatExamTimer(questionTimeLeft)}</span>
                   </div>
                 )}
               </div>
 
-              {/* Right: Submit Assessment Action */}
-              <div className="flex items-center gap-2">
+              {/* Right: Autosave Status Indicator & Actions */}
+              <div className="flex items-center gap-2 sm:gap-3">
+                <div className="flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] sm:text-xs font-medium border border-border/60 bg-muted/30">
+                  {saveStatus === 'saved' && (
+                    <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                      <CheckCircle2 className="size-3" /> Saved
+                    </span>
+                  )}
+                  {saveStatus === 'saving' && (
+                    <span className="inline-flex items-center gap-1 text-muted-foreground">
+                      <RefreshCw className="size-3 animate-spin" /> Saving...
+                    </span>
+                  )}
+                  {saveStatus === 'offline_saved' && (
+                    <span className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400">
+                      <WifiOff className="size-3" /> Offline — saved locally
+                    </span>
+                  )}
+                  {saveStatus === 'unsaved' && (
+                    <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400">
+                      <Save className="size-3" /> Unsaved draft
+                    </span>
+                  )}
+                  {saveStatus === 'error' && (
+                    <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400">
+                      <AlertCircle className="size-3" /> Save failed
+                    </span>
+                  )}
+                </div>
+
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setIsSidebarOpen(true)}
+                  className="h-8 px-2.5 text-xs font-medium cursor-pointer"
+                  aria-label="Open Question Navigation Panel"
+                >
+                  <ListOrdered className="size-3.5 mr-1" />
+                  <span className="hidden sm:inline">Questions</span>
+                </Button>
+
                 <Button
                   variant="danger"
                   size="sm"
                   onClick={() => setConfirmOpen(true)}
                   disabled={submitting}
-                  className="font-semibold text-xs sm:text-sm px-3 sm:px-4 h-9 shadow-xs"
+                  className="font-semibold text-xs px-2.5 sm:px-3 h-8 shadow-xs"
                 >
-                  <Send className="size-3.5 mr-1.5" />
-                  <span>Submit Assessment</span>
+                  <Send className="size-3 mr-1" />
+                  <span className="hidden sm:inline">Finish Exam</span>
                 </Button>
               </div>
             </header>
+
+            {/* Collapsible Question Navigation Panel Trigger Arrow (Hidden by default, small chevron control on screen edge) */}
+            <button
+              type="button"
+              onClick={() => setIsSidebarOpen((prev) => !prev)}
+              className={cn(
+                'fixed left-0 top-1/2 -translate-y-1/2 z-40 flex items-center justify-center',
+                'h-12 w-6 rounded-r-lg bg-card border border-l-0 border-border shadow-md',
+                'text-muted-foreground hover:text-foreground hover:bg-muted transition-colors cursor-pointer',
+                'focus:outline-hidden focus:ring-2 focus:ring-primary'
+              )}
+              title={isSidebarOpen ? 'Hide Question Panel' : 'Show Question Panel'}
+              aria-label={isSidebarOpen ? 'Hide Question Panel' : 'Show Question Panel'}
+            >
+              {isSidebarOpen ? <ChevronLeft className="size-4" /> : <ChevronRight className="size-4" />}
+            </button>
+
+            {/* Collapsible Question Navigation Drawer (Hidden by default) */}
+            {isSidebarOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-40 bg-black/40 backdrop-blur-xs transition-opacity"
+                  onClick={() => setIsSidebarOpen(false)}
+                />
+                <aside
+                  className={cn(
+                    'fixed inset-y-0 left-0 z-50 w-72 sm:w-80 bg-card border-r border-border shadow-2xl flex flex-col',
+                    'animate-in slide-in-from-left duration-200'
+                  )}
+                >
+                  <div className="h-14 px-4 border-b border-border flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <ListOrdered className="size-4 text-primary" />
+                      <span className="font-bold text-sm text-foreground">Question Navigator</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setIsSidebarOpen(false)}
+                      className="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted cursor-pointer"
+                      aria-label="Close Navigator"
+                    >
+                      <X className="size-4" />
+                    </button>
+                  </div>
+
+                  {/* Legend with Accessible Colors AND Icons */}
+                  <div className="p-3 bg-muted/30 border-b border-border grid grid-cols-2 gap-2 text-[11px]">
+                    <div className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-medium">
+                      <Lock className="size-3 shrink-0" />
+                      <span>Saved &amp; Locked</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 text-amber-600 dark:text-amber-400 font-medium">
+                      <Edit3 className="size-3 shrink-0" />
+                      <span>Draft (Unsaved)</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 text-muted-foreground">
+                      <Circle className="size-3 shrink-0" />
+                      <span>Unattempted</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 text-primary font-semibold">
+                      <span className="size-2.5 rounded-full border-2 border-primary shrink-0" />
+                      <span>Current</span>
+                    </div>
+                  </div>
+
+                  {/* Question Grid */}
+                  <div className="flex-1 overflow-y-auto p-4 scroll-thin">
+                    <div className="grid grid-cols-5 gap-2">
+                      {questions.map((q, idx) => {
+                        const isCur = idx === currentIndex;
+                        const isLocked = Boolean(lockedQuestions[q.id]);
+                        const ans = answers[q.id];
+                        const hasAns =
+                          ans !== undefined &&
+                          ans !== null &&
+                          String(ans).trim() !== '' &&
+                          (!Array.isArray(ans) || ans.length > 0);
+
+                        let statusTone = 'border-border/60 bg-muted/20 text-muted-foreground hover:bg-muted/40';
+                        let StatusIcon = Circle;
+
+                        if (isLocked) {
+                          statusTone = 'border-emerald-500/60 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-bold';
+                          StatusIcon = Lock;
+                        } else if (hasAns) {
+                          statusTone = 'border-amber-500/60 bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium';
+                          StatusIcon = Edit3;
+                        }
+
+                        return (
+                          <button
+                            key={q.id}
+                            type="button"
+                            onClick={() => {
+                              if (timingMode === 'PER_QUESTION' && idx !== currentIndex) {
+                                toast.info('In timed per-question mode, navigate using the bottom controls.');
+                                return;
+                              }
+                              if (!isCurrentQuestionLocked && currentQuestion) {
+                                void saveCurrentDraft(undefined, undefined, false, false);
+                              }
+                              setCurrentIndex(idx);
+                              currentIndexRef.current = idx;
+                              if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                                setIsSidebarOpen(false);
+                              }
+                            }}
+                            className={cn(
+                              'relative h-11 rounded-lg border text-xs flex flex-col items-center justify-center transition-all select-none cursor-pointer',
+                              statusTone,
+                              isCur && 'ring-2 ring-primary ring-offset-2 ring-offset-background font-extrabold'
+                            )}
+                            aria-label={`Question ${idx + 1}: ${isLocked ? 'Saved and locked' : hasAns ? 'Draft answer' : 'Unattempted'}`}
+                          >
+                            <span>{idx + 1}</span>
+                            <StatusIcon className="size-2.5 mt-0.5" />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </aside>
+              </>
+            )}
 
             {/* Micro-Progress Bar for Timed Questions (Only in PER_QUESTION mode) */}
             {timingMode === 'PER_QUESTION' && (
@@ -1279,9 +1978,9 @@ export default function AssessmentAttemptPage() {
               </div>
             )}
 
-            {/* Main Question Area: Occupies most of the screen */}
-            <main className="flex-1 min-h-0 overflow-y-auto px-4 py-6 sm:p-8 scroll-thin">
-              <div className="max-w-4xl mx-auto w-full pb-24">
+            {/* Main Question Area: Prioritizes question content with maximum available screen space */}
+            <main className="flex-1 min-h-0 overflow-y-auto px-4 py-6 sm:p-8 scroll-thin pb-28">
+              <div className="max-w-4xl mx-auto w-full">
                 {currentQuestion && (
                   <div className="space-y-6">
                     {/* Answer Reveal Phase Banner */}
@@ -1303,15 +2002,35 @@ export default function AssessmentAttemptPage() {
                       </div>
                     )}
 
-                    {/* Question Header & Marks */}
-                    <div className="flex items-start justify-between gap-4 border-b border-border pb-4">
-                      <h1 className="text-lg sm:text-2xl font-semibold leading-relaxed text-foreground">
-                        {currentQuestion.text}
-                      </h1>
-                      <Badge tone="neutral" className="shrink-0 text-xs font-semibold">
+                    {/* Question Header: Status Badge & Marks */}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-border pb-4">
+                      <div className="flex items-center gap-2">
+                        {isCurrentQuestionLocked ? (
+                          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-bold border border-emerald-500/30">
+                            <Lock className="size-3.5" />
+                            <span>SAVED &amp; LOCKED</span>
+                          </div>
+                        ) : answers[currentQuestion.id] !== undefined && answers[currentQuestion.id] !== null && String(answers[currentQuestion.id]).trim() !== '' ? (
+                          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-xs font-medium border border-amber-500/30">
+                            <Edit3 className="size-3.5" />
+                            <span>DRAFT (UNSAVED)</span>
+                          </div>
+                        ) : (
+                          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-muted/60 text-muted-foreground text-xs font-medium border border-border">
+                            <Circle className="size-3.5" />
+                            <span>UNATTEMPTED</span>
+                          </div>
+                        )}
+                      </div>
+                      <Badge tone="neutral" className="shrink-0 text-xs font-semibold self-start sm:self-auto">
                         +{currentQuestion.marks} Mark{currentQuestion.marks === 1 ? '' : 's'}
                       </Badge>
                     </div>
+
+                    {/* Question Text */}
+                    <h1 className="text-lg sm:text-2xl font-semibold leading-relaxed text-foreground">
+                      {currentQuestion.text}
+                    </h1>
 
                     {/* Question Image (if present) */}
                     {currentQuestion.image && (
@@ -1392,6 +2111,10 @@ export default function AssessmentAttemptPage() {
                                 {option.text}
                               </div>
 
+                              {isCurrentQuestionLocked && isSelected && (
+                                <Lock className="size-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-1" />
+                              )}
+
                               {/* Subtle indicator during answer reveal */}
                               {questionPhase === 'revealing' && currentReveal && (
                                 <span className="ml-2 shrink-0 text-xs font-semibold">
@@ -1419,89 +2142,82 @@ export default function AssessmentAttemptPage() {
                         {currentReveal.explanation}
                       </div>
                     )}
-
-                    {/* Active Question Navigation Controls */}
-                    {(() => {
-                      const curAns = answers[currentQuestion.id];
-                      const hasSelectedAnswer =
-                        curAns !== undefined &&
-                        curAns !== null &&
-                        String(curAns).trim() !== '' &&
-                        (!Array.isArray(curAns) || curAns.length > 0);
-
-                      return (
-                        <div className="flex items-center justify-between pt-6 border-t border-border mt-8">
-                          {/* Left: Attempt status indicator */}
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs text-muted-foreground font-medium">
-                              Question {currentIndex + 1} of {questions.length}
-                              {questionPhase === 'revealing' ? (
-                                <span className="ml-2 text-primary font-semibold">(Reviewing Answer)</span>
-                              ) : isCurrentQuestionLocked ? (
-                                <span className="ml-2 text-rose-500 font-semibold">(Locked)</span>
-                              ) : hasSelectedAnswer ? (
-                                <span className="ml-2 text-emerald-500 font-semibold">(Answer Selected)</span>
-                              ) : (
-                                <span className="ml-2 text-amber-500 font-medium">
-                                  {timingMode === 'FIXED_TOTAL' ? '(Select an answer to proceed)' : '(Awaiting answer)'}
-                                </span>
-                              )}
-                            </span>
-                          </div>
-
-                          {/* Right: Next / Submit Action */}
-                          <div className="flex items-center gap-3">
-                            {questionPhase === 'revealing' ? (
-                              <Button
-                                variant="primary"
-                                size="md"
-                                disabled
-                                className="h-10 px-6 font-semibold shadow-xs opacity-90 cursor-not-allowed"
-                              >
-                                <Clock className="size-4 mr-2 animate-spin" />
-                                <span>Advancing in {revealCountdown}s...</span>
-                              </Button>
-                            ) : currentIndex < questions.length - 1 ? (
-                              <Button
-                                variant="primary"
-                                size="md"
-                                onClick={timingMode === 'FIXED_TOTAL' ? handleFixedTotalNext : handlePerQuestionNext}
-                                disabled={
-                                  submitting ||
-                                  (timingMode === 'FIXED_TOTAL' && !hasSelectedAnswer)
-                                }
-                                className="h-10 px-6 font-semibold shadow-xs"
-                              >
-                                <span>Next Question</span>
-                                <ChevronRight className="size-4 ml-1" />
-                              </Button>
-                            ) : (
-                              <Button
-                                variant="danger"
-                                size="md"
-                                onClick={
-                                  timingMode === 'FIXED_TOTAL'
-                                    ? handleFixedTotalNext
-                                    : () => setConfirmOpen(true)
-                                }
-                                disabled={
-                                  submitting ||
-                                  (timingMode === 'FIXED_TOTAL' && !hasSelectedAnswer)
-                                }
-                                className="h-10 px-6 font-semibold shadow-xs"
-                              >
-                                <Send className="size-4 mr-1.5" />
-                                <span>Submit Assessment</span>
-                              </Button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })()}
                   </div>
                 )}
               </div>
             </main>
+
+            {/* Bottom Examination Navigation Controls: Previous, Next & Save, Next */}
+            <footer className="fixed bottom-0 left-0 right-0 z-30 bg-card/95 backdrop-blur-md border-t border-border px-4 py-3 sm:px-8 flex items-center justify-between">
+              {/* Left: PREVIOUS */}
+              <Button
+                variant="secondary"
+                size="md"
+                disabled={currentIndex === 0 || questionPhase === 'revealing' || submitting}
+                onClick={handlePrevious}
+                className="h-11 px-3 sm:px-6 font-semibold cursor-pointer"
+                aria-label="Move to previous question"
+              >
+                <ArrowLeft className="size-4 mr-1 sm:mr-2" />
+                <span className="hidden sm:inline">Previous</span>
+                <span className="sm:hidden">← Prev</span>
+              </Button>
+
+              {/* Center: NEXT & SAVE (Permanent answer submission action) */}
+              <Button
+                variant="primary"
+                size="md"
+                disabled={questionPhase === 'revealing' || submitting}
+                onClick={handleNextAndSave}
+                className={cn(
+                  'h-11 px-4 sm:px-8 font-bold shadow-md cursor-pointer',
+                  'bg-emerald-600 hover:bg-emerald-700 text-white dark:bg-emerald-600 dark:hover:bg-emerald-500'
+                )}
+                aria-label="Save answer permanently and advance to next question"
+              >
+                {submitting ? (
+                  <>
+                    <RefreshCw className="size-4 mr-1.5 animate-spin" />
+                    <span>Saving...</span>
+                  </>
+                ) : (
+                  <>
+                    <Check className="size-4 mr-1 sm:mr-2" />
+                    <span className="hidden sm:inline">Next &amp; Save</span>
+                    <span className="sm:hidden">✓ Save</span>
+                  </>
+                )}
+              </Button>
+
+              {/* Right: NEXT (Navigation only, does not lock) or Submit on last question */}
+              {currentIndex < questions.length - 1 ? (
+                <Button
+                  variant="secondary"
+                  size="md"
+                  disabled={questionPhase === 'revealing' || submitting}
+                  onClick={handleNext}
+                  className="h-11 px-3 sm:px-6 font-semibold cursor-pointer"
+                  aria-label="Move to next question without saving permanently"
+                >
+                  <span className="hidden sm:inline">Next</span>
+                  <span className="sm:hidden">Next →</span>
+                  <ArrowRight className="size-4 ml-1 sm:ml-2 hidden sm:inline" />
+                </Button>
+              ) : (
+                <Button
+                  variant="danger"
+                  size="md"
+                  disabled={questionPhase === 'revealing' || submitting}
+                  onClick={() => setConfirmOpen(true)}
+                  className="h-11 px-3 sm:px-6 font-semibold cursor-pointer"
+                  aria-label="Submit entire assessment"
+                >
+                  <Send className="size-4 mr-1 sm:mr-2" />
+                  <span className="hidden sm:inline">Submit Assessment</span>
+                  <span className="sm:hidden">Submit</span>
+                </Button>
+              )}
+            </footer>
 
             {/* Floating Live Camera Thumbnail in Bottom-Right Corner */}
             {cameraRequired && (

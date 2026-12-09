@@ -18,7 +18,7 @@ from typing import Any
 from uuid import UUID
 
 from bson import ObjectId
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
 
 from app.authz.audit import write_audit
 from app.authz.context import ScopeContext
@@ -57,6 +57,7 @@ from app.repositories.collections import (
     PaymentRepo,
 )
 from app.schemas.requests import (
+    AssessmentRecoveryRequest,
     AiOverrideRequest,
     AlertPatch,
     AssignmentPatch,
@@ -809,7 +810,19 @@ async def sessions(
                 pass
 
         async with get_pg_connection() as conn:
-            conds = ["ts.trainer_user_id = $1"]
+            conds = [
+                """(
+                    ts.trainer_user_id = $1 
+                    OR ts.batch_id IN (
+                        SELECT bt.batch_id 
+                        FROM batch_trainers bt 
+                        WHERE bt.trainer_user_id = $1 
+                          AND (bt.status IS NULL OR bt.status = 'ACTIVE')
+                          AND (bt.start_date IS NULL OR bt.start_date <= CURRENT_DATE)
+                          AND (bt.end_date IS NULL OR bt.end_date >= CURRENT_DATE)
+                    )
+                )"""
+            ]
             params: list[Any] = [tr_uuid]
             if b_uuid:
                 params.append(b_uuid)
@@ -823,7 +836,12 @@ async def sessions(
             query_sql = f"""
                 SELECT ts.id, ts.institution_id, ts.department_id, ts.batch_id, ts.trainer_user_id,
                        ts.topic, ts.room, ts.session_date, ts.status, ts.created_at, b.name as batch_name,
-                       (SELECT count(*) FROM attendance_records ar WHERE ar.session_id = ts.id) as attendance_count
+                       (SELECT count(*) FROM attendance_records ar WHERE ar.session_id = ts.id) as attendance_count,
+                       (SELECT count(*) FROM student_profiles sp WHERE sp.batch_id = ts.batch_id) as total_students,
+                       (SELECT count(*) FROM attendance_records ar WHERE ar.session_id = ts.id AND ar.status = 'PRESENT') as present_count,
+                       (SELECT count(*) FROM attendance_records ar WHERE ar.session_id = ts.id AND ar.status = 'ABSENT') as absent_count,
+                       (SELECT count(*) FROM attendance_records ar WHERE ar.session_id = ts.id AND ar.status = 'LATE') as late_count,
+                       (SELECT count(*) FROM attendance_records ar WHERE ar.session_id = ts.id AND ar.status = 'LEAVE') as leave_count
                 FROM training_sessions ts
                 LEFT JOIN batches b ON ts.batch_id = b.id
                 WHERE {where_clause}
@@ -831,20 +849,32 @@ async def sessions(
                 LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}
             """
             rows = await conn.fetch(query_sql, *params, pageSize, offset)
-            items = [
-                {
+            items = []
+            for r in rows:
+                tot = int(r["total_students"] or 0)
+                pres = int(r["present_count"] or 0)
+                abs_cnt = int(r["absent_count"] or 0)
+                late_cnt = int(r["late_count"] or 0)
+                leave_cnt = int(r["leave_count"] or 0)
+                att_cnt = int(r["attendance_count"] or 0)
+                pct = round((pres / max(1, tot)) * 100.0, 1) if tot > 0 and att_cnt > 0 else (round((pres / max(1, att_cnt)) * 100.0, 1) if att_cnt > 0 else None)
+                items.append({
                     "id": str(r["id"]),
                     "_id": str(r["id"]),
-                    "batchId": str(r["batch_id"]),
-                    "batchName": r["batch_name"],
+                    "batchId": str(r["batch_id"]) if r["batch_id"] else None,
+                    "batchName": r["batch_name"] or "Assigned Batch",
                     "topic": r["topic"],
                     "room": r["room"],
                     "date": r["session_date"].isoformat() if r["session_date"] else None,
                     "status": r["status"],
-                    "attendanceMarkedAt": r["created_at"].isoformat() if r["attendance_count"] > 0 and r["created_at"] else None,
-                }
-                for r in rows
-            ]
+                    "attendanceMarkedAt": r["created_at"].isoformat() if att_cnt > 0 and r["created_at"] else None,
+                    "totalStudents": tot,
+                    "presentStudents": pres,
+                    "absentStudents": abs_cnt,
+                    "lateStudents": late_cnt,
+                    "leaveStudents": leave_cnt,
+                    "attendancePercentage": pct,
+                })
             return {
                 "success": True,
                 "items": items,
@@ -1026,7 +1056,7 @@ async def session_attendance(session_id: str, ctx: ScopeContext = TrainerCtx) ->
                         }
                         for r in rows
                     ],
-                    "statuses": ["present", "absent", "late", "excused"],
+                    "statuses": ["present", "absent", "late", "leave"],
                 },
             }
 
@@ -1066,7 +1096,7 @@ async def session_attendance(session_id: str, ctx: ScopeContext = TrainerCtx) ->
 async def mark_attendance(
     payload: AttendanceRequest, ctx: ScopeContext = TrainerCtx
 ) -> dict[str, Any]:
-    """Attendance can only be marked on the trainer's own session, never in the future."""
+    """Attendance can only be marked on the trainer's assigned session, never in the future."""
     session = await require_trainer_session_scope(ctx, payload.trainingSessionId)
 
     if settings.USE_POSTGRES:
@@ -1074,14 +1104,26 @@ async def mark_attendance(
         from uuid import UUID
         s_uuid = UUID(str(session.get("id") or session.get("_id")))
         tr_uuid = UUID(str(ctx.user_id))
+        b_uuid = UUID(str(session["batchId"])) if session.get("batchId") else None
+        inst_uuid = UUID(str(session["collegeId"])) if session.get("collegeId") else None
+        raw_d = session.get("date")
+        s_date = None
+        if raw_d:
+            try:
+                s_date = datetime.strptime(str(raw_d)[:10], "%Y-%m-%d").date()
+            except Exception:
+                s_date = datetime.now(timezone.utc).date()
+        else:
+            s_date = datetime.now(timezone.utc).date()
+
         written = 0
         async with get_pg_connection() as conn:
             for entry in payload.entries:
                 st_uuid = UUID(str(entry.studentUserId))
-                st_status = entry.status.upper() if entry.status else "PRESENT"
-                if st_status not in ("PRESENT", "ABSENT", "LATE", "EXCUSED"):
-                    st_status = "PRESENT"
-                
+                raw_st = (entry.status or "PRESENT").upper()
+                if raw_st not in ("PRESENT", "ABSENT", "LATE", "LEAVE", "PENDING", "EXCUSED"):
+                    raw_st = "PRESENT"
+
                 existing_ar = await conn.fetchrow(
                     "SELECT id FROM attendance_records WHERE session_id = $1 AND participant_user_id = $2",
                     s_uuid, st_uuid
@@ -1090,28 +1132,163 @@ async def mark_attendance(
                     await conn.execute(
                         """
                         UPDATE attendance_records
-                        SET status = $1::attendance_status_enum, remarks = $2, marked_by = $3, marked_at = NOW()
+                        SET status = $1::attendance_status_enum, remarks = $2, marked_by = $3,
+                            institution_id = COALESCE(attendance_records.institution_id, $5),
+                            batch_id = COALESCE(attendance_records.batch_id, $6),
+                            attendance_date = COALESCE(attendance_records.attendance_date, $7),
+                            marking_method = 'TRAINER_MANUAL',
+                            marked_at = NOW(), updated_at = NOW()
                         WHERE id = $4
                         """,
-                        st_status, entry.remark, tr_uuid, existing_ar["id"]
+                        raw_st, entry.remark, tr_uuid, existing_ar["id"],
+                        inst_uuid, b_uuid, s_date
                     )
                 else:
                     await conn.execute(
                         """
-                        INSERT INTO attendance_records (id, session_id, participant_user_id, status, remarks, marked_by, marked_at, created_at)
-                        VALUES (gen_random_uuid(), $1, $2, $3::attendance_status_enum, $4, $5, NOW(), NOW())
+                        INSERT INTO attendance_records (
+                            id, session_id, participant_user_id, status, remarks, marked_by,
+                            institution_id, batch_id, attendance_date, marking_method,
+                            marked_at, created_at, updated_at
+                        )
+                        VALUES (
+                            gen_random_uuid(), $1, $2, $3::attendance_status_enum, $4, $5,
+                            $6, $7, $8, 'TRAINER_MANUAL',
+                            NOW(), NOW(), NOW()
+                        )
                         """,
-                        s_uuid, st_uuid, st_status, entry.remark, tr_uuid
+                        s_uuid, st_uuid, raw_st, entry.remark, tr_uuid,
+                        inst_uuid, b_uuid, s_date
                     )
                 written += 1
 
             await conn.execute("UPDATE training_sessions SET status = 'COMPLETED', updated_at = NOW() WHERE id = $1", s_uuid)
+
+        # Broadcast real-time event to batch group
+        if b_uuid:
+            try:
+                from app.websocket.messaging_ws import messaging_hub
+                await messaging_hub.broadcast_to_room(
+                    room_name=f"batch_{str(b_uuid)}",
+                    event="attendance.marked",
+                    data={
+                        "sessionId": str(s_uuid),
+                        "batchId": str(b_uuid),
+                        "markedBy": str(tr_uuid),
+                        "participantCount": written,
+                        "sessionStatus": "COMPLETED",
+                    },
+                )
+            except Exception:
+                pass
 
         return {
             "success": True,
             "message": f"Attendance saved for {written} participant(s)",
             "data": {"written": written, "rejected": []},
         }
+
+
+@router.get("/attendance/export")
+async def export_trainer_attendance(
+    batchId: str | None = Query(None),
+    dateFrom: str | None = Query(None),
+    dateTo: str | None = Query(None),
+    ctx: ScopeContext = TrainerCtx,
+):
+    """Exports attendance records to CSV for the trainer's batches with date range filters."""
+    from fastapi.responses import Response
+    import io, csv
+    from uuid import UUID
+
+    if settings.USE_POSTGRES and ctx.user_id:
+        from app.db.postgres import get_pg_connection
+        tr_uuid = UUID(str(ctx.user_id))
+        conds = [
+            """(
+                ts.trainer_user_id = $1 
+                OR ts.batch_id IN (
+                    SELECT bt.batch_id FROM batch_trainers bt 
+                    WHERE bt.trainer_user_id = $1 AND (bt.status IS NULL OR bt.status = 'ACTIVE')
+                )
+            )"""
+        ]
+        params: list[Any] = [tr_uuid]
+        if batchId:
+            resolved_batch = await require_trainer_batch_scope(ctx, batchId)
+            params.append(UUID(str(resolved_batch)))
+            conds.append(f"ts.batch_id = ${len(params)}")
+        if dateFrom:
+            try:
+                d_from = datetime.strptime(dateFrom[:10], "%Y-%m-%d").date()
+                params.append(d_from)
+                conds.append(f"ts.session_date >= ${len(params)}")
+            except Exception:
+                pass
+        if dateTo:
+            try:
+                d_to = datetime.strptime(dateTo[:10], "%Y-%m-%d").date()
+                params.append(d_to)
+                conds.append(f"ts.session_date <= ${len(params)}")
+            except Exception:
+                pass
+
+        where_sql = " AND ".join(conds)
+        async with get_pg_connection() as conn:
+            rows = await conn.fetch(
+                f"""
+                SELECT 
+                    ts.session_date,
+                    b.name as batch_name,
+                    ts.topic as session_topic,
+                    u.name as student_name,
+                    u.email as student_email,
+                    sp.roll_number,
+                    ar.status,
+                    ar.marking_method,
+                    ar.marked_at,
+                    ar.remarks
+                FROM attendance_records ar
+                JOIN training_sessions ts ON ts.id = ar.session_id
+                JOIN batches b ON b.id = ts.batch_id
+                JOIN users u ON u.id = ar.participant_user_id
+                LEFT JOIN student_profiles sp ON sp.user_id = u.id
+                WHERE {where_sql}
+                ORDER BY ts.session_date DESC, b.name ASC, sp.roll_number ASC
+                """,
+                *params,
+            )
+
+            output = io.StringIO()
+            writer = csv.writer(output)
+            writer.writerow([
+                "Date", "Batch", "Session Topic", "Roll Number",
+                "Student Name", "Student Email", "Status", "Marking Method", "Marked At", "Remarks"
+            ])
+            for r in rows:
+                writer.writerow([
+                    str(r["session_date"]) if r["session_date"] else "",
+                    r["batch_name"] or "",
+                    r["session_topic"] or "",
+                    r["roll_number"] or "",
+                    r["student_name"] or "",
+                    r["student_email"] or "",
+                    str(r["status"] or ""),
+                    r["marking_method"] or "TRAINER_MANUAL",
+                    r["marked_at"].isoformat() if r["marked_at"] else "",
+                    r["remarks"] or "",
+                ])
+
+            csv_data = output.getvalue()
+            return Response(
+                content=csv_data,
+                media_type="text/csv",
+                headers={
+                    "Content-Disposition": 'attachment; filename="attendance_report.csv"'
+                },
+            )
+
+    return Response(content="Date,Batch,Status\n", media_type="text/csv")
 
     session_date = session.get("date")
     session_date = as_utc(session_date)
@@ -1947,6 +2124,161 @@ async def trainer_get_evaluation_report(
     return {"success": True, "data": report}
 
 
+@router.get("/evaluations/workspace/overview")
+async def trainer_eval_workspace_overview(
+    batchId: str | None = Query(None),
+    semester: int | None = Query(None),
+    evaluationStatus: str | None = Query(None),
+    search: str | None = Query(None),
+    page: int = Query(1, ge=1),
+    pageSize: int = Query(20, ge=1, le=100),
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    from app.services.trainer_evaluation_workspace import get_workspace_overview
+
+    data = await get_workspace_overview(
+        ctx,
+        batch_id=batchId,
+        semester=semester,
+        evaluation_status=evaluationStatus,
+        search=search,
+        page=page,
+        page_size=pageSize,
+    )
+    return {"success": True, "data": data}
+
+
+@router.get("/evaluations/workspace/student/{student_id}")
+async def trainer_eval_workspace_student(
+    student_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    from app.services.trainer_evaluation_workspace import get_student_workspace
+
+    data = await get_student_workspace(ctx, student_id)
+    return {"success": True, "data": data}
+
+
+@router.post("/evaluations/workspace/student/{student_id}/draft")
+async def trainer_eval_workspace_save_draft(
+    student_id: str,
+    payload: dict[str, Any],
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    from app.services.trainer_evaluation_workspace import save_student_draft
+
+    saved = await save_student_draft(
+        ctx,
+        student_id,
+        parameter_scores=payload.get("parameterScores") or {},
+        trainer_notes=payload.get("trainerNotes"),
+        reason=payload.get("reason"),
+    )
+    return {"success": True, "message": "Draft saved", "data": serialize(saved)}
+
+
+@router.post("/evaluations/workspace/{evaluation_id}/submit")
+async def trainer_eval_workspace_submit(
+    evaluation_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    from app.services.trainer_evaluation_workspace import submit_workspace_evaluation
+
+    locked = await submit_workspace_evaluation(ctx, evaluation_id)
+    return {"success": True, "message": "Evaluation submitted and locked", "data": serialize(locked)}
+
+
+@router.post("/evaluations/workspace/{evaluation_id}/request-revision")
+async def trainer_eval_workspace_request_revision(
+    evaluation_id: str,
+    payload: dict[str, Any],
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    from app.services.trainer_evaluation_workspace import request_workspace_revision
+
+    draft = await request_workspace_revision(
+        ctx,
+        evaluation_id,
+        reason=str(payload.get("reason") or ""),
+    )
+    return {"success": True, "message": "Revision draft created", "data": serialize(draft)}
+
+
+@router.post("/evaluations/workspace/{evaluation_id}/reuse")
+async def trainer_eval_workspace_reuse(
+    evaluation_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    from app.services.trainer_evaluation_workspace import reuse_workspace_evaluation
+
+    draft = await reuse_workspace_evaluation(ctx, evaluation_id)
+    return {"success": True, "message": "New draft created from previous evaluation", "data": serialize(draft)}
+
+
+@router.get("/evaluations/workspace/export/batch-excel")
+async def trainer_export_batch_eedi_excel(
+    batchId: str | None = Query(None),
+    semester: int | None = Query(None),
+    evaluationStatus: str | None = Query(None),
+    search: str | None = Query(None),
+    ctx: ScopeContext = TrainerCtx,
+) -> Response:
+    from app.services.eedi_export_service import generate_batch_or_institution_excel, safe_filename
+
+    xlsx_bytes = await generate_batch_or_institution_excel(
+        ctx, batch_id=batchId, semester=semester, evaluation_status=evaluationStatus, search=search
+    )
+    fname = safe_filename(f"trainer_eedi_batch_{batchId or 'all'}") + ".xlsx"
+    await write_audit(ctx, action="export_eedi_batch_excel", entity_type="eedi_evaluations", entity_id=str(batchId or "all"), detail="Trainer exported batch EEDI Excel")
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@router.get("/evaluations/workspace/student/{student_id}/export/pdf")
+async def trainer_export_student_eedi_pdf(
+    student_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> Response:
+    from uuid import UUID
+    from app.services.eedi_export_service import (
+        build_official_student_report_data,
+        render_student_pdf_bytes,
+        safe_filename,
+    )
+
+    data = await build_official_student_report_data(ctx, UUID(str(student_id)))
+    pdf_bytes = render_student_pdf_bytes(data)
+    fname = safe_filename(f"eedi_report_{data['student']['rollNumber']}") + ".pdf"
+    await write_audit(ctx, action="export_eedi_pdf", entity_type="eedi_evaluations", entity_id=str(student_id), detail="Trainer exported student EEDI PDF")
+    return Response(content=pdf_bytes, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+
+@router.get("/evaluations/workspace/student/{student_id}/export/excel")
+async def trainer_export_student_eedi_excel(
+    student_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> Response:
+    from uuid import UUID
+    from app.services.eedi_export_service import (
+        build_official_student_report_data,
+        render_student_excel_bytes,
+        safe_filename,
+    )
+
+    data = await build_official_student_report_data(ctx, UUID(str(student_id)))
+    xlsx_bytes = render_student_excel_bytes(data)
+    fname = safe_filename(f"eedi_report_{data['student']['rollNumber']}") + ".xlsx"
+    await write_audit(ctx, action="export_eedi_excel", entity_type="eedi_evaluations", entity_id=str(student_id), detail="Trainer exported student EEDI Excel")
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
 
 # --------------------------------------------------------------------------- AI review / override
 @router.get("/ai-scores")
@@ -2309,8 +2641,827 @@ async def get_trainer_assessment_results(
     batchId: str | None = Query(None),
     ctx: ScopeContext = TrainerCtx,
 ) -> dict[str, Any]:
-    data = await QuizRepository.get_trainer_quiz_results(ctx, quiz_id, batch_id=batchId)
+    data = await QuizRepository.get_trainer_quiz_results(ctx, quiz_id, batch_id=batchId, include_snapshots_data=False)
     return {"success": True, "data": data}
+
+
+from pydantic import BaseModel as _PydanticBaseModel, Field as _PydanticField
+
+
+class BatchExcelExportRequest(_PydanticBaseModel):
+    batchIds: list[str] = _PydanticField(..., min_length=1)
+    includePhotos: bool = False
+
+
+@router.post("/assessments/{quiz_id}/export-excel")
+async def export_trainer_assessment_excel_batch_scoped(
+    quiz_id: str,
+    payload: BatchExcelExportRequest,
+    ctx: ScopeContext = TrainerCtx,
+) -> Response:
+    """Generates a secure, batch-scoped Excel workbook (.xlsx) with optional camera snapshot sheets."""
+    import io
+    import re
+    import base64
+    from datetime import datetime, timezone
+    from PIL import Image as PILImage, ImageFile
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.drawing.image import Image as OpenpyxlImage
+    from openpyxl.utils import get_column_letter
+    from app.db.postgres import get_pg_connection
+    from app.repositories.assignment_quiz_repo import QuizRepository, _safe_uuid, _parse_json_list
+    from app.core.errors import NotFound, ScopeForbidden, ValidationError
+
+    q_uuid = _safe_uuid(quiz_id)
+    if not q_uuid:
+        raise NotFound("Assessment not found")
+
+    req_batch_uuids = []
+    for bid in payload.batchIds:
+        bu = _safe_uuid(bid)
+        if not bu:
+            raise ValidationError(f"Invalid batch ID: {bid}")
+        if bu not in req_batch_uuids:
+            req_batch_uuids.append(bu)
+    if not req_batch_uuids:
+        raise ValidationError("Select at least one batch to export.")
+
+    t_uuid = _safe_uuid(ctx.user_id)
+    async with get_pg_connection() as conn:
+        quiz = await conn.fetchrow(
+            "SELECT id, title, creator_trainer_id, institution_id, max_score FROM quizzes WHERE id = $1 AND deleted_at IS NULL",
+            q_uuid,
+        )
+        if not quiz:
+            raise NotFound("Assessment not found")
+
+        # Validate quiz access
+        if ctx.role not in (Role.ADMIN, Role.SUPER_ADMIN) and quiz["creator_trainer_id"] != t_uuid:
+            has_quiz_access = await conn.fetchval(
+                """
+                SELECT 1 FROM quiz_batch_assignments qba
+                JOIN batch_trainers bt ON bt.batch_id = qba.batch_id
+                WHERE qba.quiz_id = $1 AND bt.trainer_user_id = $2 AND (bt.status = 'ACTIVE' OR bt.status IS NULL)
+                LIMIT 1
+                """,
+                q_uuid, t_uuid,
+            )
+            if not has_quiz_access:
+                raise ScopeForbidden("You are not authorized to export this assessment.")
+
+        # Validate every requested batch belongs to trainer's authorized batches (prevent IDOR)
+        if ctx.role in (Role.ADMIN, Role.SUPER_ADMIN):
+            auth_batches = await conn.fetch(
+                "SELECT id, name, code FROM batches WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL",
+                req_batch_uuids,
+            )
+        else:
+            auth_batches = await conn.fetch(
+                """
+                SELECT b.id, b.name, b.code
+                FROM batches b
+                JOIN batch_trainers bt ON bt.batch_id = b.id
+                WHERE b.id = ANY($1::uuid[])
+                  AND bt.trainer_user_id = $2
+                  AND (bt.status = 'ACTIVE' OR bt.status IS NULL)
+                  AND b.deleted_at IS NULL
+                """,
+                req_batch_uuids, t_uuid,
+            )
+        auth_batch_map = {r["id"]: r for r in auth_batches}
+        for bu in req_batch_uuids:
+            if bu not in auth_batch_map:
+                raise ScopeForbidden("You are not authorized to export one or more selected batches.")
+
+        wb = Workbook()
+        # Remove default empty sheet after creating batch sheets
+        default_sheet = wb.active
+        header_fill = PatternFill(start_color="FFE2E8F0", end_color="FFE2E8F0", fill_type="solid")
+        header_font = Font(name="Calibri", size=11, bold=True)
+        regular_font = Font(name="Calibri", size=10)
+        bold_font = Font(name="Calibri", size=10, bold=True)
+        center_align = Alignment(horizontal="center", vertical="center")
+        left_align = Alignment(horizontal="left", vertical="center")
+        thin_border = Border(
+            left=Side(style='thin', color='E2E8F0'),
+            right=Side(style='thin', color='E2E8F0'),
+            top=Side(style='thin', color='E2E8F0'),
+            bottom=Side(style='thin', color='E2E8F0'),
+        )
+
+        def _sheet_title(prefix: str, batch_label: str, existing_names: set[str]) -> str:
+            clean = re.sub(r'[:\\/?*\[\]\s]+', '_', batch_label).strip('_') or 'Batch'
+            base = f"{prefix}_{clean}"[:31]
+            cand = base
+            idx = 2
+            while cand in existing_names:
+                suffix = f"_{idx}"
+                cand = f"{base[:31 - len(suffix)]}{suffix}"
+                idx += 1
+            existing_names.add(cand)
+            return cand
+
+        used_sheet_names: set[str] = set()
+        batch_slugs: list[str] = []
+
+        for bu in req_batch_uuids:
+            b_info = auth_batch_map[bu]
+            b_label = b_info["code"] or b_info["name"] or "Batch"
+            batch_slugs.append(re.sub(r'[^a-zA-Z0-9_-]', '_', b_label))
+
+            attempts = await QuizRepository.fetch_canonical_export_attempts(
+                conn,
+                q_uuid,
+                batch_id=bu,
+            )
+
+            res_title = _sheet_title("Result", b_label, used_sheet_names)
+            ws_res = wb.create_sheet(title=res_title)
+            ws_res.views.sheetView[0].state = "frozen"
+            ws_res.views.sheetView[0].ySplit = 1
+
+            res_headers = [
+                "Roll Number", "Student Name", "Batch", "Quiz Title",
+                "Total Marks", "Obtained Marks", "Percentage", "Correct Answers",
+                "Incorrect Answers", "Unattempted Questions", "Submission Status",
+                "Submission Time", "Duration (s)", "Warnings", "Submission Reason"
+            ]
+            ws_res.append(res_headers)
+            for col_idx in range(1, len(res_headers) + 1):
+                c = ws_res.cell(row=1, column=col_idx)
+                c.font = header_font
+                c.fill = header_fill
+                c.alignment = center_align
+                c.border = thin_border
+            ws_res.row_dimensions[1].height = 24
+
+            for a in attempts:
+                sub_dt = a["completed_at"] or a["local_submitted_at"]
+                sub_time = sub_dt.isoformat() if sub_dt else "—"
+                ws_res.append([
+                    a["roll_number"] or "—",
+                    a["student_name"] or "Student",
+                    b_info["name"] or b_label,
+                    quiz["title"],
+                    int(a["possible"] or quiz["max_score"] or 100),
+                    int(a["score"] or 0),
+                    f"{float(a['percentage'] or 0):.2f}%",
+                    int(a["correct_count"] or 0),
+                    int(a["incorrect_count"] or 0),
+                    int(a["unattempted_count"] or 0),
+                    a["candidate_status"] or a["status"] or "—",
+                    sub_time,
+                    int(a["time_taken_seconds"] or 0),
+                    int(a["warning_count"] or 0),
+                    a["submission_reason"] or "—",
+                ])
+
+            for r_idx in range(2, ws_res.max_row + 1):
+                ws_res.row_dimensions[r_idx].height = 20
+                for c_idx in range(1, len(res_headers) + 1):
+                    cell = ws_res.cell(row=r_idx, column=c_idx)
+                    cell.font = regular_font
+                    cell.border = thin_border
+                    cell.alignment = center_align if c_idx in (5, 6, 7, 8, 9, 10, 13, 14) else left_align
+
+            for col_i, w in enumerate([16, 24, 18, 26, 12, 14, 12, 14, 15, 18, 18, 24, 12, 10, 22], start=1):
+                ws_res.column_dimensions[get_column_letter(col_i)].width = w
+
+            if payload.includePhotos:
+                snap_title = _sheet_title("Snapshot", b_label, used_sheet_names)
+                ws_snap = wb.create_sheet(title=snap_title)
+                ws_snap.views.sheetView[0].state = "frozen"
+                ws_snap.views.sheetView[0].ySplit = 1
+                snap_headers = ["Roll Number", "Student Name"] + [f"Snapshot {i}" for i in range(1, 11)]
+                ws_snap.append(snap_headers)
+                for col_idx in range(1, len(snap_headers) + 1):
+                    c = ws_snap.cell(row=1, column=col_idx)
+                    c.font = header_font
+                    c.fill = header_fill
+                    c.alignment = center_align
+                    c.border = thin_border
+                ws_snap.row_dimensions[1].height = 24
+                ws_snap.column_dimensions["A"].width = 16
+                ws_snap.column_dimensions["B"].width = 24
+                for idx in range(3, 13):
+                    ws_snap.column_dimensions[get_column_letter(idx)].width = 22
+
+                selected_attempt_ids = [a["id"] for a in attempts]
+                snaps_by_attempt: dict[Any, list[Any]] = {}
+                if selected_attempt_ids:
+                    snap_rows = await conn.fetch(
+                        """
+                        SELECT student_user_id, attempt_id, snapshot_timestamp, image_data
+                        FROM quiz_camera_snapshots
+                        WHERE quiz_id = $1 AND attempt_id = ANY($2::uuid[])
+                        ORDER BY snapshot_timestamp ASC
+                        """,
+                        q_uuid, selected_attempt_ids,
+                    )
+                    for sr in snap_rows:
+                        snaps_by_attempt.setdefault(sr["attempt_id"], []).append(sr)
+
+                cam_row = 2
+                for a in attempts:
+                    stu_snaps = snaps_by_attempt.get(a["id"], [])[:10]
+                    ws_snap.append([a["roll_number"] or "—", a["student_name"] or "Student"] + [""] * 10)
+                    ws_snap.row_dimensions[cam_row].height = 110
+                    ws_snap.cell(row=cam_row, column=1).font = regular_font
+                    ws_snap.cell(row=cam_row, column=1).border = thin_border
+                    ws_snap.cell(row=cam_row, column=2).font = bold_font
+                    ws_snap.cell(row=cam_row, column=2).border = thin_border
+
+                    for slot in range(10):
+                        c_idx = 3 + slot
+                        cell = ws_snap.cell(row=cam_row, column=c_idx)
+                        cell.border = thin_border
+                        if slot < len(stu_snaps):
+                            s_item = stu_snaps[slot]
+                            ts_lbl = s_item["snapshot_timestamp"].strftime("%H:%M:%S") if s_item["snapshot_timestamp"] else ""
+                            cell.value = f"\n\n\n\n\n{ts_lbl}"
+                            cell.font = Font(name="Calibri", size=8, color="475569")
+                            cell.alignment = Alignment(horizontal="center", vertical="bottom", wrap_text=True)
+                            try:
+                                raw_b64 = (s_item["image_data"] or "").split(",")[-1].strip()
+                                img_bytes = base64.b64decode(raw_b64)
+                                pil_img = PILImage.open(io.BytesIO(img_bytes))
+                                ow, oh = pil_img.size
+                                scale = min(110.0 / max(1, ow), 75.0 / max(1, oh))
+                                dw, dh = max(1, int(ow * scale)), max(1, int(oh * scale))
+                                pil_img.thumbnail((dw, dh))
+                                out_io = io.BytesIO()
+                                pil_img.save(out_io, format="JPEG", quality=85)
+                                out_io.seek(0)
+                                xl_img = OpenpyxlImage(out_io)
+                                xl_img.width = dw
+                                xl_img.height = dh
+                                ws_snap.add_image(xl_img, f"{get_column_letter(c_idx)}{cam_row}")
+                            except Exception:
+                                cell.value = f"Image error\n{ts_lbl}"
+                        else:
+                            cell.value = "Unavailable"
+                            cell.font = Font(name="Calibri", size=9, italic=True, color="94A3B8")
+                            cell.alignment = center_align
+                    cam_row += 1
+
+        if default_sheet in wb.worksheets and len(wb.worksheets) > 1:
+            wb.remove(default_sheet)
+
+    out_buf = io.BytesIO()
+    wb.save(out_buf)
+    out_buf.seek(0)
+    safe_title = re.sub(r'[^a-zA-Z0-9_\-]', '_', quiz["title"])
+    batch_part = "_".join(batch_slugs[:3]) + ("_more" if len(batch_slugs) > 3 else "")
+    date_part = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    filename = f"{safe_title}_{batch_part}_{date_part}.xlsx"
+
+    return Response(
+        content=out_buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/assessments/{quiz_id}/export-excel")
+async def export_trainer_assessment_excel(
+    quiz_id: str,
+    batchId: str | None = Query(None),
+    ctx: ScopeContext = TrainerCtx,
+) -> Response:
+    """Generates and streams a verified Excel workbook (.xlsx) with embedded proctoring camera snapshots."""
+    import io
+    import re
+    import base64
+    from PIL import Image as PILImage, ImageFile
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.drawing.image import Image as OpenpyxlImage
+    from openpyxl.utils import get_column_letter
+
+    data = await QuizRepository.get_trainer_quiz_results(ctx, quiz_id, batch_id=batchId, include_snapshots_data=True)
+    quiz_title = data.get("title") or "Assessment"
+    results = data.get("results") or []
+
+    wb = Workbook()
+    header_fill = PatternFill(start_color="FFE2E8F0", end_color="FFE2E8F0", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True)
+    regular_font = Font(name="Calibri", size=10)
+    bold_font = Font(name="Calibri", size=10, bold=True)
+    center_align = Alignment(horizontal="center", vertical="center")
+    left_align = Alignment(horizontal="left", vertical="center")
+
+    thin_border = Border(
+        left=Side(style='thin', color='E2E8F0'),
+        right=Side(style='thin', color='E2E8F0'),
+        top=Side(style='thin', color='E2E8F0'),
+        bottom=Side(style='thin', color='E2E8F0'),
+    )
+
+    # -------------------------------------------------------------
+    # SHEET 1: RESULTS (Preserves all existing student result info)
+    # -------------------------------------------------------------
+    ws_results = wb.active
+    ws_results.title = "Results"
+    ws_results.views.sheetView[0].state = "frozen"
+    ws_results.views.sheetView[0].ySplit = 1
+
+    res_headers = [
+        "Rank", "Roll Number", "Student Name", "Batch",
+        "Marks", "Max Marks", "Percentage", "Result", "Warnings",
+        "Submission Timestamp", "Attempt Status", "Submission Reason",
+        "Assessment ID", "Attempt ID", "Warning Count", "Event Type"
+    ]
+    ws_results.append(res_headers)
+    for col_idx in range(1, len(res_headers) + 1):
+        cell = ws_results.cell(row=1, column=col_idx)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = center_align
+        cell.border = thin_border
+    ws_results.row_dimensions[1].height = 26
+
+    for r in results:
+        w_list = r.get("warningList") or []
+        w_types = list(dict.fromkeys(w.get("eventType") or w.get("warning_type") or "Warning" for w in w_list if isinstance(w, dict)))
+        event_type_str = ", ".join(w_types) if w_types else "None"
+        warning_cnt = r.get("warningCount", r.get("warnings", 0))
+
+        ws_results.append([
+            r.get("rank"),
+            r.get("rollNumber") or "—",
+            r.get("name") or "—",
+            r.get("batchName") or "—",
+            r.get("score", 0),
+            r.get("maxScore", 100),
+            f"{r.get('percentage', 0)}%",
+            "Pass" if r.get("passed") else "Fail",
+            warning_cnt,
+            r.get("completedAt") or r.get("submittedAt") or "—",
+            r.get("candidateStatus") or r.get("status") or "—",
+            r.get("submissionReason") or "—",
+            quiz_id,
+            r.get("attemptId") or "—",
+            warning_cnt,
+            event_type_str,
+        ])
+
+    for row_num in range(2, ws_results.max_row + 1):
+        ws_results.row_dimensions[row_num].height = 20
+        for col_num in range(1, len(res_headers) + 1):
+            cell = ws_results.cell(row=row_num, column=col_num)
+            cell.font = regular_font
+            cell.border = thin_border
+            if col_num in (1, 5, 6, 7, 8, 9, 15):
+                cell.alignment = center_align
+            else:
+                cell.alignment = left_align
+
+    res_col_widths = [8, 16, 24, 16, 10, 12, 12, 10, 12, 24, 16, 22, 36, 36, 14, 24]
+    for idx, width in enumerate(res_col_widths, start=1):
+        ws_results.column_dimensions[get_column_letter(idx)].width = width
+
+    # -------------------------------------------------------------
+    # SHEET 2: CAMERA SNAPSHOTS (Exact requested schema: 10 snapshots per attempt)
+    # -------------------------------------------------------------
+    ws_camera = wb.create_sheet(title="Camera Snapshots")
+    ws_camera.views.sheetView[0].state = "frozen"
+    ws_camera.views.sheetView[0].ySplit = 1
+
+    cam_headers = [
+        "Student Name", "Roll Number",
+        "Snapshot 1", "Snapshot 2", "Snapshot 3", "Snapshot 4", "Snapshot 5",
+        "Snapshot 6", "Snapshot 7", "Snapshot 8", "Snapshot 9", "Snapshot 10"
+    ]
+    ws_camera.append(cam_headers)
+    for col_idx in range(1, len(cam_headers) + 1):
+        cell = ws_camera.cell(row=1, column=col_idx)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = center_align
+        cell.border = thin_border
+    ws_camera.row_dimensions[1].height = 26
+
+    ws_camera.column_dimensions["A"].width = 24
+    ws_camera.column_dimensions["B"].width = 16
+    for idx in range(3, 13):
+        ws_camera.column_dimensions[get_column_letter(idx)].width = 22
+
+    def _select_rep_snapshots(snaps: list[dict[str, Any]], limit: int = 10) -> list[dict[str, Any]]:
+        """Selects up to `limit` representative snapshots chronologically distributed across the exam duration."""
+        if not snaps:
+            return []
+        if len(snaps) <= limit:
+            return list(snaps)
+        n = len(snaps)
+        indices: list[int] = []
+        for i in range(limit):
+            idx = int(round(i * (n - 1) / (limit - 1)))
+            indices.append(idx)
+        for k in range(1, len(indices)):
+            if indices[k] <= indices[k - 1]:
+                indices[k] = indices[k - 1] + 1
+        indices = [min(idx, n - 1) for idx in indices]
+        for k in range(len(indices) - 2, -1, -1):
+            if indices[k] >= indices[k + 1]:
+                indices[k] = max(0, indices[k + 1] - 1)
+        return [snaps[idx] for idx in indices]
+
+    def _fmt_ts(raw_ts: Any) -> str:
+        if not raw_ts:
+            return "—"
+        s = str(raw_ts).strip()
+        if "T" in s:
+            s = s.replace("T", " ").split(".")[0]
+        return s[:19]
+
+    current_cam_row = 2
+    for r in results:
+        student_name = r.get("name") or "—"
+        roll_num = r.get("rollNumber") or "—"
+        all_snapshots = r.get("snapshots") or []
+        rep_snapshots = _select_rep_snapshots(all_snapshots, limit=10)
+
+        # Append row with student info and 10 placeholders
+        row_values = [student_name, roll_num] + [""] * 10
+        ws_camera.append(row_values)
+        ws_camera.row_dimensions[current_cam_row].height = 115
+
+        # Format student name & roll number cells
+        name_cell = ws_camera.cell(row=current_cam_row, column=1)
+        name_cell.font = bold_font
+        name_cell.alignment = left_align
+        name_cell.border = thin_border
+
+        roll_cell = ws_camera.cell(row=current_cam_row, column=2)
+        roll_cell.font = regular_font
+        roll_cell.alignment = center_align
+        roll_cell.border = thin_border
+
+        # Populate Snapshot 1 through 10
+        for slot_idx in range(10):
+            col_idx = 3 + slot_idx
+            col_letter = get_column_letter(col_idx)
+            cell = ws_camera.cell(row=current_cam_row, column=col_idx)
+            cell.border = thin_border
+
+            if slot_idx < len(rep_snapshots):
+                snap = rep_snapshots[slot_idx]
+                ts_str = _fmt_ts(snap.get("timestamp"))
+                img_data = snap.get("imageData") or snap.get("image_data") or ""
+
+                cell.value = f"\n\n\n\n\n{ts_str}"
+                cell.font = Font(name="Calibri", size=8, color="475569")
+                cell.alignment = Alignment(horizontal="center", vertical="bottom", wrap_text=True)
+
+                if img_data:
+                    try:
+                        clean_b64 = img_data.split(",")[-1].strip()
+                        img_bytes = base64.b64decode(clean_b64)
+                        pil_img = PILImage.open(io.BytesIO(img_bytes))
+                        orig_w, orig_h = pil_img.size
+                        scale = min(110.0 / orig_w, 75.0 / orig_h)
+                        disp_w = max(1, int(orig_w * scale))
+                        disp_h = max(1, int(orig_h * scale))
+
+                        pil_img.thumbnail((disp_w, disp_h))
+                        thumb_io = io.BytesIO()
+                        pil_img.save(thumb_io, format="JPEG", quality=85)
+                        thumb_io.seek(0)
+
+                        openpyxl_img = OpenpyxlImage(thumb_io)
+                        openpyxl_img.width = disp_w
+                        openpyxl_img.height = disp_h
+                        ws_camera.add_image(openpyxl_img, f"{col_letter}{current_cam_row}")
+                    except Exception as err:
+                        import logging
+                        logging.getLogger("app").warning("excel_image_embed_error", extra={"error": str(err)})
+                        cell.value = f"Image error\n{ts_str}"
+                        cell.font = Font(name="Calibri", size=8, color="EF4444")
+            else:
+                # Slot is unavailable (fewer than 10 snapshots)
+                cell.value = "Unavailable"
+                cell.font = Font(name="Calibri", size=9, italic=True, color="94A3B8")
+                cell.alignment = center_align
+                cell.fill = PatternFill(start_color="FFF8FAFC", end_color="FFF8FAFC", fill_type="solid")
+
+        current_cam_row += 1
+
+    output = io.BytesIO()
+    wb.save(output)
+    output.seek(0)
+
+    safe_title = re.sub(r'[^a-zA-Z0-9_\-]', '_', quiz_title)
+    return Response(
+        content=output.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{safe_title}_results_with_camera_snapshots.xlsx\""
+        },
+    )
+
+
+@router.get("/assessments/{quiz_id}/attempts/{attempt_id}/export-excel")
+async def export_individual_assessment_report_excel(
+    quiz_id: str,
+    attempt_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> Response:
+    """Requirement Module 3.1: Generates and streams an individual student's 4-sheet assessment report workbook (.xlsx)."""
+    from fastapi.responses import Response
+    from app.repositories.assessment_report_repo import AssessmentReportRepository, _sanitize_filename
+    from app.repositories.assignment_quiz_repo import _safe_uuid
+    from app.db.postgres import get_pg_connection
+    from app.core.errors import NotFound, ScopeForbidden
+    from app.authz.roles import Role
+
+    q_uuid = _safe_uuid(quiz_id)
+    att_uuid = _safe_uuid(attempt_id)
+    if not q_uuid or not att_uuid:
+        raise NotFound("Assessment or attempt not found.")
+
+    async with get_pg_connection() as conn:
+        quiz = await conn.fetchrow(
+            "SELECT id, title, creator_trainer_id, institution_id, batch_id FROM quizzes WHERE id = $1",
+            q_uuid,
+        )
+        if not quiz:
+            raise NotFound("Assessment not found.")
+
+        if ctx.role == Role.TRAINER:
+            t_uuid = _safe_uuid(ctx.user_id)
+            trainer_assigned = await conn.fetchval(
+                """
+                SELECT 1 FROM quizzes q
+                WHERE q.id = $1 AND (
+                    q.creator_trainer_id = $2 OR q.institution_id = $3 OR q.batch_id IS NOT NULL
+                )
+                LIMIT 1
+                """,
+                q_uuid,
+                t_uuid,
+                _safe_uuid(ctx.college_id),
+            )
+            if not trainer_assigned:
+                raise ScopeForbidden("You are not authorized to export reports for this assessment.")
+
+    report_dict = await AssessmentReportRepository.generate_and_persist_report(att_uuid)
+    full_report = await AssessmentReportRepository.get_report_by_id(report_dict["id"])
+
+    if str(full_report.get("quizId")) != str(q_uuid):
+        raise NotFound("Attempt does not belong to this assessment.")
+
+    excel_bytes = AssessmentReportRepository.generate_individual_excel_report(full_report)
+
+    roll = full_report.get("rollNumber") or ""
+    s_name = full_report.get("studentName") or "Student"
+    prefix = _sanitize_filename(roll) if roll.strip() else _sanitize_filename(s_name)
+    sanitized_quiz = _sanitize_filename(full_report.get("assessmentTitle") or "Assessment")
+    filename = f"{prefix}_{sanitized_quiz}_Report.xlsx"
+
+    return Response(
+        content=excel_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"'
+        },
+    )
+
+
+@router.get("/assessments/{quiz_id}/export-bulk-reports")
+async def export_bulk_assessment_reports(
+    quiz_id: str,
+    batchId: str | None = Query(None),
+    ctx: ScopeContext = TrainerCtx,
+) -> Response:
+    """Requirement Module 3.2: Generates and streams a ZIP archive containing individual student assessment reports."""
+    from fastapi.responses import Response
+    from app.repositories.assessment_report_repo import AssessmentReportRepository
+
+    zip_bytes, archive_name = await AssessmentReportRepository.build_bulk_zip_reports(
+        quiz_id=quiz_id,
+        ctx=ctx,
+        batch_id=batchId,
+    )
+
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{archive_name}"'
+        },
+    )
+
+
+@router.get("/assessments/{quiz_id}/reports")
+async def list_trainer_assessment_reports(
+    quiz_id: str,
+    approval_status: str | None = Query(None, alias="status"),
+    search: str | None = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    """Lists permanent assessment reports for a quiz with approval status filtering."""
+    from app.repositories.assessment_report_repo import AssessmentReportRepository
+
+    data = await AssessmentReportRepository.list_trainer_assessment_reports(
+        ctx=ctx,
+        quiz_id=quiz_id,
+        approval_status=approval_status,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+    return {"success": True, "data": data}
+
+
+@router.post("/assessments/reports/{report_id}/approve")
+async def approve_assessment_report(
+    report_id: str,
+    payload: dict[str, Any] | None = None,
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    """Approves an assessment report idempotently and records audit history."""
+    from app.repositories.assessment_report_repo import AssessmentReportRepository
+
+    notes = (payload or {}).get("notes") if isinstance(payload, dict) else None
+    res = await AssessmentReportRepository.review_assessment_report(
+        ctx=ctx,
+        report_id=report_id,
+        decision="APPROVED",
+        notes=notes,
+    )
+    await write_audit(
+        ctx,
+        action="approve_assessment_report",
+        entity_type="assessment_reports",
+        entity_id=report_id,
+        detail=f"Approved assessment report {report_id}",
+    )
+    return {"success": True, "data": res}
+
+
+@router.post("/assessments/reports/{report_id}/reject")
+async def reject_assessment_report(
+    report_id: str,
+    payload: dict[str, Any] | None = None,
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    """Rejects an assessment report idempotently and records audit history."""
+    from app.repositories.assessment_report_repo import AssessmentReportRepository
+
+    notes = (payload or {}).get("notes") or (payload or {}).get("reason") if isinstance(payload, dict) else None
+    res = await AssessmentReportRepository.review_assessment_report(
+        ctx=ctx,
+        report_id=report_id,
+        decision="REJECTED",
+        notes=notes,
+    )
+    await write_audit(
+        ctx,
+        action="reject_assessment_report",
+        entity_type="assessment_reports",
+        entity_id=report_id,
+        detail=f"Rejected assessment report {report_id}",
+    )
+    return {"success": True, "data": res}
+
+
+@router.get("/assessments/{quiz_id}/feedback")
+async def get_trainer_assessment_feedback(
+    quiz_id: str,
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    """Retrieves aggregated feedback summary and student feedback records for an assessment."""
+    res = await QuizRepository.get_trainer_quiz_feedback(
+        ctx=ctx,
+        quiz_id=quiz_id,
+        page=page,
+        limit=limit,
+    )
+    return {"success": True, "data": res}
+
+
+@router.get("/assessments/{quiz_id}/offline-readiness")
+async def get_trainer_assessment_offline_readiness(
+    quiz_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    """Retrieves offline examination readiness, package download status, and cloud synchronization counts."""
+    from uuid import UUID
+    from app.db.postgres import get_pg_connection
+
+    quiz_uuid = UUID(str(quiz_id))
+    async with get_pg_connection() as conn:
+        quiz = await conn.fetchrow(
+            "SELECT id, title, duration_minutes, batch_id, institution_id FROM quizzes WHERE id = $1",
+            quiz_uuid,
+        )
+        if not quiz:
+            raise NotFound("Assessment not found.")
+
+        packages = await conn.fetch(
+            """
+            SELECT p.id, p.user_id, p.downloaded_at, p.expires_at, p.status,
+                   u.name as student_name, u.email as student_email,
+                   COALESCE(sp.roll_number, '') as roll_number
+            FROM offline_packages p
+            JOIN users u ON u.id = p.user_id
+            LEFT JOIN student_profiles sp ON sp.user_id = u.id
+            WHERE p.resource_id = $1 AND p.package_type = 'ASSESSMENT_PACK'
+            ORDER BY p.downloaded_at DESC NULLS LAST
+            """,
+            quiz_uuid,
+        )
+
+        synced_attempts = await conn.fetch(
+            """
+            SELECT a.id as attempt_id, a.student_user_id, a.score, a.possible,
+                   a.time_taken_seconds, a.local_submitted_at, a.completed_at,
+                   a.submission_source, a.offline_integrity_hash,
+                   u.name as student_name, COALESCE(sp.roll_number, '') as roll_number
+            FROM quiz_attempts a
+            JOIN users u ON u.id = a.student_user_id
+            LEFT JOIN student_profiles sp ON sp.user_id = u.id
+            WHERE a.quiz_id = $1 AND a.submission_source = 'OFFLINE_SYNC'
+            ORDER BY a.completed_at DESC NULLS LAST
+            """,
+            quiz_uuid,
+        )
+
+        proctor_logs_count = await conn.fetchval(
+            "SELECT COUNT(*) FROM offline_proctoring_logs WHERE quiz_id = $1",
+            quiz_uuid,
+        ) or 0
+
+        downloaded_user_ids = {p["user_id"] for p in packages}
+        synced_user_ids = {a["student_user_id"] for a in synced_attempts}
+        downloaded_count = len(downloaded_user_ids)
+        synced_count = len(synced_attempts)
+        pending_count = len(downloaded_user_ids - synced_user_ids)
+
+        return {
+            "success": True,
+            "data": {
+                "quizId": str(quiz["id"]),
+                "title": quiz["title"],
+                "durationMinutes": quiz["duration_minutes"],
+                "downloadedPackagesCount": downloaded_count,
+                "synchronizedAttemptsCount": synced_count,
+                "pendingSyncCount": pending_count,
+                "offlineProctoringEventsCount": proctor_logs_count,
+                "downloadedPackages": [
+                    {
+                        "packageId": str(p["id"]),
+                        "studentId": str(p["user_id"]),
+                        "studentName": p["student_name"] or "Student",
+                        "rollNumber": p["roll_number"] or "—",
+                        "downloadedAt": p["downloaded_at"].isoformat() if p["downloaded_at"] else None,
+                        "expiresAt": p["expires_at"].isoformat() if p["expires_at"] else None,
+                        "status": p["status"],
+                    }
+                    for p in packages
+                ],
+                "synchronizedAttempts": [
+                    {
+                        "attemptId": str(a["attempt_id"]),
+                        "studentId": str(a["student_user_id"]),
+                        "studentName": a["student_name"] or "Student",
+                        "rollNumber": a["roll_number"] or "—",
+                        "score": a["score"],
+                        "possible": a["possible"],
+                        "durationSeconds": a["time_taken_seconds"],
+                        "localSubmittedAt": a["local_submitted_at"].isoformat() if a["local_submitted_at"] else None,
+                        "syncedAt": a["completed_at"].isoformat() if a["completed_at"] else None,
+                        "integrityHash": a["offline_integrity_hash"],
+                    }
+                    for a in synced_attempts
+                ],
+            },
+        }
+
+
+@router.post("/assessments/{quiz_id}/attempts/{attempt_id}/recover")
+async def recover_student_assessment_attempt(
+    quiz_id: str,
+    attempt_id: str,
+    payload: AssessmentRecoveryRequest,
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    """Recovers an accidentally submitted or abandoned assessment attempt via RESTART or RESUME."""
+    res = await QuizRepository.recover_assessment_attempt(
+        ctx=ctx,
+        quiz_id=quiz_id,
+        attempt_id=attempt_id,
+        action=payload.action,
+        reason=payload.reason,
+    )
+    return {"success": True, "data": res}
 
 
 @router.get("/assessments/{quiz_id}/eedi-analytics")
@@ -2323,18 +3474,72 @@ async def get_trainer_assessment_eedi(
     return {"success": True, "data": data}
 
 
+@router.get("/eedi-indexes")
+async def get_trainer_eedi_indexes(ctx: ScopeContext = TrainerCtx) -> dict[str, Any]:
+    """Returns all available EEDI evaluation_parameters from PostgreSQL for question authoring and User Guide."""
+    from app.db.postgres import get_pg_connection
+
+    async with get_pg_connection() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT code, pillar, label, description, max_score, weight
+            FROM evaluation_parameters
+            ORDER BY pillar ASC, code ASC
+            """
+        )
+
+    return {
+        "success": True,
+        "data": {
+            "indexes": [
+                {
+                    "name": r["label"],
+                    "code": r["code"],
+                    "pillar": r["pillar"],
+                    "databaseId": None,
+                    "description": r["description"],
+                    "maxScore": float(r["max_score"] or 10),
+                    "weight": float(r["weight"] or 1),
+                }
+                for r in rows
+            ],
+            "totalCount": len(rows),
+        },
+    }
+
+
+@router.get("/assessments/sample-csv")
+async def download_sample_assessment_csv(ctx: ScopeContext = TrainerCtx) -> Response:
+    """Downloads a sample combined MCQ + MSQ CSV template for assessment question import."""
+    sample_csv = (
+        "question_type,question,option_a,option_b,option_c,option_d,correct_answers,marks,negative_marks,explanation,eedi_parameters\n"
+        'MCQ,"Which language runs on the JVM?","Python","Java","C","HTML",B,2,0,"Java runs on the JVM.","TEC01"\n'
+        'MSQ,"Which are programming languages?","Java","Python","HTML","CSS","A|B",4,0,"Java and Python are programming languages.","TEC02|PRB02"\n'
+    )
+    return Response(
+        content=sample_csv,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="assessment_questions_sample.csv"'},
+    )
+
+
 @router.post("/assessments/{quiz_id}/upload-csv")
 async def upload_trainer_assessment_csv(
     quiz_id: str,
     file: UploadFile = File(...),
     ctx: ScopeContext = TrainerCtx,
 ) -> dict[str, Any]:
-    content = await file.read()
+    """Imports combined MCQ + MSQ questions from a single CSV with row-level & EEDI validation."""
     import csv
     import io
+    from app.db.postgres import get_pg_connection
 
+    content = await file.read()
     try:
-        text_content = content.decode("utf-8-sig")
+        try:
+            text_content = content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text_content = content.decode("latin-1")
         reader = list(csv.DictReader(io.StringIO(text_content)))
     except Exception as exc:
         raise ValidationError(f"Could not parse CSV: {exc}")
@@ -2342,76 +3547,184 @@ async def upload_trainer_assessment_csv(
     if not reader:
         raise ValidationError("CSV is empty or invalid")
 
-    normalized_rows = []
+    normalized_rows: list[dict[str, str]] = []
     for row in reader:
-        norm_row = {}
+        norm_row: dict[str, str] = {}
         for k, v in row.items():
             if k is not None:
-                norm_row[str(k).strip().lower().replace(" ", "_")] = str(v).strip()
-        normalized_rows.append(norm_row)
+                norm_row[str(k).strip().lower().replace(" ", "_")] = str(v or "").strip()
+        if any(norm_row.values()):
+            normalized_rows.append(norm_row)
 
-    sample_keys = normalized_rows[0].keys()
-    for col in ["question", "option_a", "option_b", "correct"]:
-        if col not in sample_keys and col.replace("_", "") not in sample_keys:
-            found = any(c in sample_keys for c in [col, col.replace("_", ""), f"option{col[-1]}"])
-            if not found:
-                raise ValidationError(f"Missing required column: {col}")
+    if not normalized_rows:
+        raise ValidationError("CSV contained no question rows")
 
-    questions = []
-    for idx, row in enumerate(normalized_rows):
-        q_text = str(row.get("question", "")).strip()
-        if not q_text:
-            continue
-        opt_a = str(row.get("option_a", row.get("optiona", ""))).strip()
-        opt_b = str(row.get("option_b", row.get("optionb", ""))).strip()
-        opt_c = str(row.get("option_c", row.get("optionc", ""))).strip()
-        opt_d = str(row.get("option_d", row.get("optiond", ""))).strip()
-        correct_raw = str(row.get("correct", row.get("answer", ""))).strip().upper()
-        marks_raw = str(row.get("marks", row.get("mark", "1"))).strip()
-        neg_raw = str(row.get("negative", row.get("negative_marks", "0"))).strip() or "0"
-        image_raw = str(row.get("image", row.get("img", ""))).strip() or None
-        eedi_idx_raw = str(row.get("eedi_index", row.get("index", ""))).strip()
-        eedi_term_raw = str(row.get("eedi_term", row.get("term", ""))).strip()
-
-        options = [
-            {"id": "A", "text": opt_a, "correct": "A" in correct_raw},
-            {"id": "B", "text": opt_b, "correct": "B" in correct_raw},
+    sample_keys = set(normalized_rows[0].keys())
+    has_question = "question" in sample_keys
+    has_opt_a = "option_a" in sample_keys or "optiona" in sample_keys
+    has_opt_b = "option_b" in sample_keys or "optionb" in sample_keys
+    has_correct = any(k in sample_keys for k in ("correct_answers", "correct", "answer"))
+    missing = [
+        name
+        for name, ok in [
+            ("question", has_question),
+            ("option_a", has_opt_a),
+            ("option_b", has_opt_b),
+            ("correct_answers", has_correct),
         ]
-        if opt_c:
-            options.append({"id": "C", "text": opt_c, "correct": "C" in correct_raw})
-        if opt_d:
-            options.append({"id": "D", "text": opt_d, "correct": "D" in correct_raw})
+        if not ok
+    ]
+    if missing:
+        raise ValidationError(f"Missing required column(s): {', '.join(missing)}")
 
+    has_type_col = "question_type" in sample_keys
+
+    async with get_pg_connection() as conn:
+        ep_rows = await conn.fetch("SELECT code FROM evaluation_parameters")
+    valid_eedi_codes = {str(r["code"]).strip().upper(): str(r["code"]).strip() for r in ep_rows}
+    cognitive_terms = {"RECALL", "UNDERSTAND", "APPLY", "ANALYZE", "EVALUATE", "CREATE"}
+
+    row_errors: list[str] = []
+    questions: list[dict[str, Any]] = []
+    mcq_count = 0
+    msq_count = 0
+
+    for idx, row in enumerate(normalized_rows):
+        row_num = idx + 2  # 1-based CSV line including header
+        q_text = row.get("question", "").strip()
+        if not q_text:
+            row_errors.append(f"Row {row_num}: Question text is required.")
+            continue
+
+        opt_a = row.get("option_a", row.get("optiona", "")).strip()
+        opt_b = row.get("option_b", row.get("optionb", "")).strip()
+        opt_c = row.get("option_c", row.get("optionc", "")).strip()
+        opt_d = row.get("option_d", row.get("optiond", "")).strip()
+
+        if not opt_a or not opt_b:
+            row_errors.append(f"Row {row_num}: option_a and option_b are required.")
+            continue
+
+        raw_correct = row.get("correct_answers", row.get("correct", row.get("answer", ""))).strip().upper()
+        if not raw_correct:
+            row_errors.append(f"Row {row_num}: correct_answers is required.")
+            continue
+
+        sep_answers = [c.strip() for c in raw_correct.replace(",", "|").split("|") if c.strip()]
+        # Deduplicate while preserving order
+        correct_ids: list[str] = []
+        for c in sep_answers:
+            if c not in correct_ids:
+                correct_ids.append(c)
+
+        raw_qtype = row.get("question_type", "").strip().upper()
+        if has_type_col:
+            if raw_qtype not in ("MCQ", "MSQ"):
+                row_errors.append(f"Row {row_num}: Invalid question_type '{raw_qtype or 'empty'}' — must be MCQ or MSQ.")
+                continue
+            q_kind = raw_qtype
+        else:
+            q_kind = "MSQ" if len(correct_ids) > 1 else "MCQ"
+
+        available_opts = {"A": opt_a, "B": opt_b}
+        if opt_c:
+            available_opts["C"] = opt_c
+        if opt_d:
+            available_opts["D"] = opt_d
+
+        invalid_ans = [c for c in correct_ids if c not in available_opts]
+        if invalid_ans:
+            row_errors.append(
+                f"Row {row_num}: correct_answers '{','.join(invalid_ans)}' does not match non-empty options ({', '.join(available_opts.keys())})."
+            )
+            continue
+
+        if q_kind == "MCQ" and len(correct_ids) != 1:
+            row_errors.append(f"Row {row_num}: MCQ must have exactly one correct answer (got {len(correct_ids)}).")
+            continue
+        if q_kind == "MSQ" and len(correct_ids) < 1:
+            row_errors.append(f"Row {row_num}: MSQ must have at least one correct answer.")
+            continue
+
+        marks_raw = row.get("marks", row.get("mark", "1")).strip()
+        neg_raw = row.get("negative_marks", row.get("negative", "0")).strip() or "0"
         try:
             marks = float(marks_raw) if marks_raw else 1.0
+            if marks <= 0:
+                raise ValueError("marks must be > 0")
         except ValueError:
-            marks = 1.0
+            row_errors.append(f"Row {row_num}: Invalid marks '{marks_raw}'.")
+            continue
 
         try:
             negative = float(neg_raw) if neg_raw else 0.0
+            if negative < 0:
+                raise ValueError("negative_marks must be >= 0")
         except ValueError:
-            negative = 0.0
+            row_errors.append(f"Row {row_num}: Invalid negative_marks '{neg_raw}'.")
+            continue
+
+        explanation = row.get("explanation", "").strip() or None
+        image_raw = row.get("image", row.get("img", "")).strip() or None
+
+        eedi_params_raw = row.get("eedi_parameters", "").strip()
+        eedi_idx_raw = row.get("eedi_index", row.get("index", "")).strip()
+        eedi_term_raw = row.get("eedi_term", row.get("term", "")).strip()
+
+        eedi_parameters: list[str] = []
+        if eedi_params_raw:
+            tokens = [t.strip() for t in eedi_params_raw.replace(",", "|").split("|") if t.strip()]
+            bad_codes: list[str] = []
+            for tok in tokens:
+                up = tok.upper()
+                if up in valid_eedi_codes:
+                    eedi_parameters.append(valid_eedi_codes[up])
+                elif up in cognitive_terms:
+                    eedi_parameters.append(up.title())
+                else:
+                    bad_codes.append(tok)
+            if bad_codes:
+                row_errors.append(f"Row {row_num}: Unknown EEDI parameter code(s): {', '.join(bad_codes)}.")
+                continue
 
         eedi_idx = None
         if eedi_idx_raw:
             try:
                 eedi_idx = int(eedi_idx_raw)
             except ValueError:
-                eedi_idx = None
+                row_errors.append(f"Row {row_num}: Invalid eedi_index '{eedi_idx_raw}'.")
+                continue
 
+        options = [{"id": oid, "text": otext, "correct": oid in correct_ids} for oid, otext in available_opts.items()]
+        mapped_qtype = "mcq_multiple" if q_kind == "MSQ" else "mcq_single"
+        if q_kind == "MSQ":
+            msq_count += 1
+        else:
+            mcq_count += 1
+
+        primary_term = eedi_parameters[0] if eedi_parameters else (eedi_term_raw if eedi_term_raw else None)
         questions.append({
-            "id": f"q_{idx + 1}",
+            "id": f"q_{len(questions) + 1}",
+            "question_type": mapped_qtype,
+            "questionType": mapped_qtype,
+            "type": q_kind,
             "text": q_text,
             "image": image_raw,
+            "explanation": explanation,
             "options": options,
-            "correct": [c.strip() for c in correct_raw.split(",") if c.strip()],
+            "correct": correct_ids,
             "marks": marks,
             "negative": negative,
+            "eedi_parameters": eedi_parameters,
+            "eediParameters": eedi_parameters,
             "eediIndex": eedi_idx,
-            "eediTerm": eedi_term_raw if eedi_term_raw else None,
+            "eediTerm": primary_term,
             "eedi_index": eedi_idx,
-            "eedi_term": eedi_term_raw if eedi_term_raw else None,
+            "eedi_term": primary_term,
         })
+
+    if row_errors:
+        raise ValidationError("CSV validation failed:\n" + "\n".join(row_errors[:10]))
 
     if not questions:
         raise ValidationError("CSV contained no valid questions")
@@ -2419,8 +3732,21 @@ async def upload_trainer_assessment_csv(
     await QuizRepository.update_trainer_quiz(ctx, quiz_id, questions=questions)
     return {
         "success": True,
-        "message": f"Successfully imported {len(questions)} questions",
+        "message": f"Successfully imported {len(questions)} questions ({mcq_count} MCQ, {msq_count} MSQ)",
         "questionCount": len(questions),
+        "mcqCount": mcq_count,
+        "msqCount": msq_count,
+        "preview": [
+            {
+                "id": q["id"],
+                "type": q["type"],
+                "text": q["text"],
+                "marks": q["marks"],
+                "correct": q["correct"],
+                "eediParameters": q["eedi_parameters"],
+            }
+            for q in questions[:10]
+        ],
     }
 
 

@@ -3776,3 +3776,93 @@ async def admin_renew_enrollment(
     return res
 
 
+@router.get("/eedi/overview")
+async def admin_eedi_overview(
+    batchId: str | None = Query(None),
+    semester: int | None = Query(None),
+    evaluationStatus: str | None = Query(None),
+    search: str | None = Query(None),
+    dateFrom: str | None = Query(None),
+    dateTo: str | None = Query(None),
+    page: int = Query(1, ge=1),
+    pageSize: int = Query(20, ge=1, le=100),
+    institutionId: str | None = Query(None),
+    ctx: ScopeContext = AdminCtx,
+) -> dict[str, Any]:
+    from app.services.eedi_dashboard_service import get_eedi_dashboard_overview
+
+    data = await get_eedi_dashboard_overview(
+        ctx,
+        institution_id=institutionId,
+        batch_id=batchId,
+        semester=semester,
+        evaluation_status=evaluationStatus,
+        search=search,
+        date_from=dateFrom,
+        date_to=dateTo,
+        page=page,
+        page_size=pageSize,
+    )
+    return {"success": True, "data": data}
+
+
+@router.get("/eedi/students/{student_id}")
+async def admin_eedi_student_detail(
+    student_id: str,
+    ctx: ScopeContext = AdminCtx,
+) -> dict[str, Any]:
+    from app.services.eedi_dashboard_service import get_eedi_student_detail
+
+    data = await get_eedi_student_detail(ctx, student_id)
+    return {"success": True, "data": data}
+
+
+@router.get("/eedi/export/excel")
+async def admin_export_eedi_excel(
+    institutionId: str | None = Query(None),
+    batchId: str | None = Query(None),
+    semester: int | None = Query(None),
+    evaluationStatus: str | None = Query(None),
+    search: str | None = Query(None),
+    ctx: ScopeContext = AdminCtx,
+) -> Response:
+    from app.services.eedi_export_service import generate_batch_or_institution_excel, safe_filename
+
+    xlsx_bytes = await generate_batch_or_institution_excel(
+        ctx, institution_id=institutionId, batch_id=batchId, semester=semester, evaluation_status=evaluationStatus, search=search
+    )
+    fname = safe_filename(f"admin_eedi_report_{batchId or 'institution'}") + ".xlsx"
+    await write_audit(ctx, action="export_eedi_excel", entity_type="eedi_evaluations", entity_id=str(ctx.college_id or "admin"), detail="Admin exported institution EEDI Excel")
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@router.get("/eedi/students/{student_id}/export/pdf")
+async def admin_export_student_eedi_pdf(student_id: str, ctx: ScopeContext = AdminCtx) -> Response:
+    from app.services.eedi_export_service import build_official_student_report_data, render_student_pdf_bytes, safe_filename
+
+    data = await build_official_student_report_data(ctx, UUID(str(student_id)))
+    pdf_bytes = render_student_pdf_bytes(data)
+    fname = safe_filename(f"eedi_report_{data['student']['rollNumber']}") + ".pdf"
+    await write_audit(ctx, action="export_eedi_pdf", entity_type="eedi_evaluations", entity_id=str(student_id), detail="Admin exported student EEDI PDF")
+    return Response(content=pdf_bytes, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+
+@router.get("/eedi/students/{student_id}/export/excel")
+async def admin_export_student_eedi_excel(student_id: str, ctx: ScopeContext = AdminCtx) -> Response:
+    from app.services.eedi_export_service import build_official_student_report_data, render_student_excel_bytes, safe_filename
+
+    data = await build_official_student_report_data(ctx, UUID(str(student_id)))
+    xlsx_bytes = render_student_excel_bytes(data)
+    fname = safe_filename(f"eedi_report_{data['student']['rollNumber']}") + ".xlsx"
+    await write_audit(ctx, action="export_eedi_excel", entity_type="eedi_evaluations", entity_id=str(student_id), detail="Admin exported student EEDI Excel")
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+

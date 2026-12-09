@@ -62,6 +62,8 @@ class UserRepository:
                        u.personal_email, u.personal_email_verified, u.personal_email_verified_at,
                        u.avatar_color, u.avatar_url, u.preferences,
                        u.reset_password_token_hash, u.reset_password_token_expires_at,
+                       u.account_access_status, u.activation_source, u.deactivation_reason,
+                       u.manual_override_locked, u.access_updated_at,
                        i.name as college_name, d.name as department_name
                 FROM users u
                 LEFT JOIN institutions i ON i.id = u.institution_id
@@ -83,6 +85,8 @@ class UserRepository:
                        u.personal_email, u.personal_email_verified, u.personal_email_verified_at,
                        u.avatar_color, u.avatar_url, u.preferences,
                        u.reset_password_token_hash, u.reset_password_token_expires_at,
+                       u.account_access_status, u.activation_source, u.deactivation_reason,
+                       u.manual_override_locked, u.access_updated_at,
                        i.name as college_name, d.name as department_name
                 FROM users u
                 LEFT JOIN institutions i ON i.id = u.institution_id
@@ -132,6 +136,7 @@ class UserRepository:
                    OR LOWER(u.email) = LOWER($1) || '@aryacollege.in'
                    OR (u.personal_email IS NOT NULL AND u.personal_email_verified = TRUE AND LOWER(u.personal_email) = LOWER($1))
                    OR UPPER(sp.roll_number) = UPPER($1)
+                   OR (u.employee_id IS NOT NULL AND UPPER(u.employee_id) = UPPER($1))
                    OR u.id::text = $1)
                   AND u.deleted_at IS NULL
                 LIMIT 1

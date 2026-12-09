@@ -31,7 +31,11 @@ services:
         value: "true"
       - key: EMAIL_PROVIDER
         value: nodemailer
+      # Runtime least-privilege role (cnc_lms_app) configured via Render env
       - key: DATABASE_URL
+        sync: false
+      # Schema-owner role from Render PostgreSQL for migrations
+      - key: MIGRATION_DATABASE_URL
         fromDatabase:
           name: cnc-postgres
           property: connectionString
@@ -127,9 +131,19 @@ services:
         value: production
       - key: USE_POSTGRES
         value: "true"
+      - key: USE_FAKE_REDIS
+        value: "false"
+      - key: ALLOW_DEV_ENDPOINTS
+        value: "false"
+      - key: COOKIE_SECURE
+        value: "true"
       - key: EMAIL_VERIFICATION_ENABLED
         value: "true"
+      # Runtime least-privilege role (cnc_lms_app) configured via Render env
       - key: DATABASE_URL
+        sync: false
+      # Schema-owner role from Render PostgreSQL for migrations
+      - key: MIGRATION_DATABASE_URL
         fromDatabase:
           name: cnc-postgres
           property: connectionString
