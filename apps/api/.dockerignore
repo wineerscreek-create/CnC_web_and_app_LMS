@@ -1,0 +1,10 @@
+# Keep the image small and free of secrets and local data
+.env
+.env.*
+!.env.example
+.storage
+__pycache__
+*.pyc
+.pytest_cache
+tests
+dump.rdb

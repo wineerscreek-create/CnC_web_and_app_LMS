@@ -1,0 +1,124 @@
+# Local development stack for SkillSharp / CnC LMS.
+#
+#   cp .env.example .env        # once; then fill in JWT_SECRET and EMAIL_SERVICE_API_KEY
+#   docker compose up --build   # http://localhost:3000 (web), http://localhost:8000/health (API)
+#
+# These are the same containers ECS will run later (API, worker, email service),
+# plus Postgres 16 and Redis 7 standing in for RDS and ElastiCache.
+# Everything here is for your laptop only: it is not used by Render, Vercel or AWS.
+# Step-by-step guide: DEVELOPMENT.md
+
+name: cnc-lms
+
+x-api-env: &api-env
+  ENV: development
+  USE_POSTGRES: "true"
+  # Local only: the app and the migrations use the same Postgres user.
+  # Production uses two roles (see apps/api/app/core/config.py, assert_production_safe).
+  DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-cnc}
+  MIGRATION_DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-cnc}
+  REDIS_URL: redis://redis:6379/0
+  JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env (see DEVELOPMENT.md)}
+  CORS_ORIGINS: http://localhost:3000
+  PUBLIC_WEB_URL: http://localhost:3000
+  # Files are written to a Docker volume instead of S3 when running locally.
+  STORAGE_DRIVER: local
+  LOCAL_STORAGE_ROOT: /app/.storage
+  # Emails go through the local email service, which only logs them (EMAIL_DRY_RUN).
+  EMAIL_PROVIDER: nodemailer
+  EMAIL_SERVICE_URL: http://email-service:3001
+  EMAIL_SERVICE_API_KEY: ${EMAIL_SERVICE_API_KEY:?Set EMAIL_SERVICE_API_KEY in .env (see DEVELOPMENT.md)}
+  EMAIL_VERIFICATION_ENABLED: ${EMAIL_VERIFICATION_ENABLED:-false}
+  LOGIN_EMAIL_OTP_ENABLED: ${LOGIN_EMAIL_OTP_ENABLED:-false}
+  AI_PROVIDER: ${AI_PROVIDER:-mock}
+  AI_API_KEY: ${AI_API_KEY:-}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-cnc}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # 5433 on your laptop, so it does not clash with a Postgres you may already run on 5432.
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-cnc}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  email-service:
+    build: ./apps/email-service
+    environment:
+      PORT: "3001"
+      NODE_ENV: development
+      EMAIL_SERVICE_API_KEY: ${EMAIL_SERVICE_API_KEY:?Set EMAIL_SERVICE_API_KEY in .env (see DEVELOPMENT.md)}
+      # Log emails instead of sending them. Set to false and add Mailjet keys to really send.
+      EMAIL_DRY_RUN: ${EMAIL_DRY_RUN:-true}
+      MAILJET_API_KEY: ${MAILJET_API_KEY:-}
+      MAILJET_SECRET_KEY: ${MAILJET_SECRET_KEY:-}
+      EMAIL_FROM: ${EMAIL_FROM:-no-reply@example.test}
+    # No ports: only the API and worker can reach it, like the private ECS service planned for AWS.
+
+  api:
+    build: ./apps/api
+    environment: *api-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      email-service:
+        condition: service_started
+    volumes:
+      - storage:/app/.storage
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  worker:
+    build: ./apps/api
+    command: ["python", "-m", "app.workers.worker"]
+    environment: *api-env
+    # The image's HEALTHCHECK calls the API's /health; the worker serves no HTTP.
+    healthcheck:
+      disable: true
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - storage:/app/.storage
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        # Server-side: the Next.js server forwards /api/v1 to the API container.
+        API_PROXY_TARGET: http://api:8000
+        # Browser-side: WebSockets go straight to the API published on your laptop.
+        NEXT_PUBLIC_WS_URL: ws://localhost:8000
+    environment:
+      API_PROXY_TARGET: http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3000:3000"
+
+volumes:
+  pgdata:
+  storage:
