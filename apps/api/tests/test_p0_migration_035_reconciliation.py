@@ -27,7 +27,7 @@ async def test_migration_035_reconciles_duplicate_active_attempts_non_destructiv
     att_old = uuid.uuid4()
     att_new = uuid.uuid4()
 
-    sql_035 = Path("apps/api/migrations/035_monitor_dedup_and_offline_indexes.sql").read_text(encoding="utf-8")
+    sql_035 = (Path(__file__).resolve().parents[1] / "migrations" / "035_monitor_dedup_and_offline_indexes.sql").read_text(encoding="utf-8")
 
     async with get_pg_connection() as conn:
         await conn.execute(

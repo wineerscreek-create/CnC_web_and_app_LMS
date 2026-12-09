@@ -3,7 +3,6 @@ Online vs Institution Trainers, and Course Invitation Lifecycle.
 """
 import uuid
 import pytest
-from bson import ObjectId
 from app.core.config import settings
 from app.authz.context import ScopeContext, Role
 from app.db.postgres import get_pg_connection
@@ -44,9 +43,9 @@ async def cleanup_test_data():
 
 
 @pytest.mark.asyncio
-async def test_provision_online_trainer(cleanup_test_data):
+async def test_provision_online_trainer(cleanup_test_data, test_super_admin_id):
     """Test provisioning an independent / online trainer without institution requirement."""
-    ctx = ScopeContext(user_id=ObjectId(), role=Role.SUPER_ADMIN, college_id=None, department_id=None, session_id="test_sess")
+    ctx = ScopeContext(user_id=test_super_admin_id, role=Role.SUPER_ADMIN, college_id=None, department_id=None, session_id="test_sess")
     
     payload = {
         "name": "Prof. Online Specialist",
@@ -79,9 +78,9 @@ async def test_provision_online_trainer(cleanup_test_data):
 
 
 @pytest.mark.asyncio
-async def test_provision_institutional_admin_and_hod(cleanup_test_data):
+async def test_provision_institutional_admin_and_hod(cleanup_test_data, test_super_admin_id):
     """Test provisioning Institutional Admin and Department HOD."""
-    ctx = ScopeContext(user_id=ObjectId(), role=Role.SUPER_ADMIN, college_id=None, department_id=None, session_id="test_sess")
+    ctx = ScopeContext(user_id=test_super_admin_id, role=Role.SUPER_ADMIN, college_id=None, department_id=None, session_id="test_sess")
     
     async with get_pg_connection() as conn:
         inst = await conn.fetchrow("SELECT id FROM institutions LIMIT 1")
@@ -127,9 +126,9 @@ async def test_provision_institutional_admin_and_hod(cleanup_test_data):
 
 
 @pytest.mark.asyncio
-async def test_provisioning_validation_and_conflict(cleanup_test_data):
+async def test_provisioning_validation_and_conflict(cleanup_test_data, test_super_admin_id):
     """Test validation errors for missing fields and duplicate emails."""
-    ctx = ScopeContext(user_id=ObjectId(), role=Role.SUPER_ADMIN, college_id=None, department_id=None, session_id="test_sess")
+    ctx = ScopeContext(user_id=test_super_admin_id, role=Role.SUPER_ADMIN, college_id=None, department_id=None, session_id="test_sess")
     
     # Missing required name/email
     with pytest.raises(ValidationError):
@@ -154,9 +153,9 @@ async def test_provisioning_validation_and_conflict(cleanup_test_data):
 
 
 @pytest.mark.asyncio
-async def test_staff_metrics_and_status_actions(cleanup_test_data):
+async def test_staff_metrics_and_status_actions(cleanup_test_data, test_super_admin_id):
     """Test staff metrics, password reset, and status toggles."""
-    ctx = ScopeContext(user_id=ObjectId(), role=Role.SUPER_ADMIN, college_id=None, department_id=None, session_id="test_sess")
+    ctx = ScopeContext(user_id=test_super_admin_id, role=Role.SUPER_ADMIN, college_id=None, department_id=None, session_id="test_sess")
     
     p = {
         "name": "Metrics Test Trainer",
@@ -188,7 +187,7 @@ async def test_staff_metrics_and_status_actions(cleanup_test_data):
         assert st == "SUSPENDED"
 
     # Activate user
-    act_res = await super_admin_activate_user(user_id, ctx)
+    act_res = await super_admin_activate_user(user_id, ctx=ctx)
     assert act_res["success"] is True
 
     async with get_pg_connection() as conn:
@@ -197,12 +196,12 @@ async def test_staff_metrics_and_status_actions(cleanup_test_data):
 
 
 @pytest.mark.asyncio
-async def test_course_invitation_lifecycle(cleanup_test_data):
+async def test_course_invitation_lifecycle(cleanup_test_data, test_super_admin_id):
     """Test complete Course Invitation workflow:
     Offer -> Pending (not assigned) -> Accept -> Assigned in course_trainers.
     Also test Reject and Withdraw.
     """
-    admin_ctx = ScopeContext(user_id=ObjectId(), role=Role.SUPER_ADMIN, college_id=None, department_id=None, session_id="admin_sess")
+    admin_ctx = ScopeContext(user_id=test_super_admin_id, role=Role.SUPER_ADMIN, college_id=None, department_id=None, session_id="admin_sess")
 
     # 1. Create Trainer
     t_payload = {

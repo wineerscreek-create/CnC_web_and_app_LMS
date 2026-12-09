@@ -117,6 +117,7 @@ apps/api/tests/*
 !apps/api/tests/test_first_login_personal_email.py
 !apps/api/tests/test_login_email_otp_toggle.py
 !apps/api/tests/test_phase0_security.py
+!apps/api/tests/shared_fixtures.py
 !apps/api/tests/test_assessment_engine_redesign.py
 !apps/api/tests/test_attendance_messaging_production.py
 !apps/api/tests/test_assessment_excel_camera_warnings.py

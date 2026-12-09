@@ -605,7 +605,15 @@ async def test_candidate_status_monitor_synchronization():
 
         from app.routers.assessment_realtime import get_assessment_monitor_data
 
-        # Fetch monitor data - should reflect student status
-        data = await get_assessment_monitor_data(str(quiz_id))
+        # Fetch monitor data - should reflect student status. The endpoint needs the
+        # caller's context; outside FastAPI it must be passed explicitly.
+        monitor_ctx = ScopeContext(
+            user_id=str(trainer_id),
+            college_id=str(inst_id),
+            department_id=None,
+            role=Role.TRAINER,
+            session_id="sess-trainer-monitor",
+        )
+        data = await get_assessment_monitor_data(str(quiz_id), monitor_ctx)
         assert data is not None
         assert "data" in data and "students" in data["data"]
