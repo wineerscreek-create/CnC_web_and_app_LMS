@@ -16,10 +16,15 @@ from app.authz.roles import ROLE_HOME, Role
 from app.core.config import settings
 from app.core.errors import NotFound, ValidationError
 from app.core.logging import get_logger
+from app.core.request_ip import client_ip
 from app.db.mongo import get_db, serialize
 from app.db.postgres import connect_to_postgres
 from app.repositories.course_repo import CourseRepository
 from app.schemas.requests import AssistantRequest
+from app.services import rate_limit
+
+ASSISTANT_RATE_PER_MINUTE = "10/minute"
+ASSISTANT_RATE_PER_DAY = "100/day"
 
 log = get_logger("app.home")
 
@@ -727,6 +732,14 @@ async def assistant(payload: AssistantRequest, request: Request) -> dict[str, An
         raise ValidationError("Please enter a question.")
 
     ctx = await optional_context(request)
+    # Abuse / cost guard. Signed-in users are limited per account (a whole campus
+    # lab can share one IP); anonymous visitors per IP. Refuse if Redis is down.
+    if ctx:
+        rl_subject = f"user:{ctx.user_id}"
+    else:
+        rl_subject = f"ip:{client_ip(request) or 'anon'}"
+    await rate_limit.enforce_rate_limit("assistant-min", rl_subject, ASSISTANT_RATE_PER_MINUTE, fail_closed=True)
+    await rate_limit.enforce_rate_limit("assistant-day", rl_subject, ASSISTANT_RATE_PER_DAY, fail_closed=True)
     lowered = question.lower()
 
     # 1. Fetch matching courses from PostgreSQL (authoritative) or MongoDB fallback

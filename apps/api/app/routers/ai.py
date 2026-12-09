@@ -13,9 +13,17 @@ from app.authz.roles import Role
 from app.core.config import settings
 # Decoupled MongoDB collections
 from app.schemas.requests import CoachRequest
+from app.services import rate_limit
 from app.services.ai_provider import get_evaluation_provider, provider_health
 from app.services.chatbot_service import answer_ai_query
 from app.services.roles_data import EEDI_DEFAULT_WEIGHTS, ROLES_DATABASE
+
+AI_RATE_PER_USER = "30/hour"
+
+
+async def _ai_rate_limit(bucket: str, ctx: ScopeContext) -> None:
+    """Per-user cap on AI endpoints; refused if Redis is down (cost/abuse guard)."""
+    await rate_limit.enforce_rate_limit(bucket, str(ctx.user_id), AI_RATE_PER_USER, fail_closed=True)
 
 router = APIRouter()
 
@@ -56,6 +64,7 @@ async def ai_chat(
     payload: ChatQueryRequest, ctx: ScopeContext = Depends(require_role(Role.STUDENT, Role.TRAINER, Role.HOD, Role.ADMIN, Role.SUPER_ADMIN))
 ) -> dict[str, Any]:
     """Execute authenticated RAG knowledge assistant query."""
+    await _ai_rate_limit("ai-chat", ctx)
     return await answer_ai_query(ctx, payload.question, payload.conversationId)
 
 
@@ -85,6 +94,7 @@ async def evaluate_assessment(
     ctx: ScopeContext = Depends(require_role(Role.STUDENT, Role.TRAINER, Role.HOD, Role.ADMIN, Role.SUPER_ADMIN))
 ) -> dict[str, Any]:
     """Evaluate candidate response using EEDI 5-parameter weighted rules and expected key points."""
+    await _ai_rate_limit("ai-assess", ctx)
     resp = payload.studentResponse.strip()
     resp_lower = resp.lower()
     q_lower = payload.questionText.lower()
@@ -197,6 +207,7 @@ async def coach(
     payload: CoachRequest, ctx: ScopeContext = Depends(require_role(Role.STUDENT))
 ) -> dict[str, Any]:
     """RAG-style grounding: the coach may only answer from this student's own session evidence."""
+    await _ai_rate_limit("ai-coach", ctx)
     grounding: list[dict[str, Any]] = []
     if not settings.USE_POSTGRES:
         try:

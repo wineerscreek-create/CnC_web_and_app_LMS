@@ -18,8 +18,15 @@ def parse_limit(spec: str) -> tuple[int, int]:
     return int(count), WINDOWS.get(unit.strip(), 60)
 
 
-async def enforce_rate_limit(bucket: str, subject: str, spec: str) -> None:
-    """Fixed-window counter. Fails closed only for auth-critical buckets."""
+async def enforce_rate_limit(
+    bucket: str, subject: str, spec: str, *, fail_closed: bool = False
+) -> None:
+    """Fixed-window counter.
+
+    If Redis is unreachable the request is allowed (fail open) unless
+    ``fail_closed`` is set, in which case it is refused. Use ``fail_closed`` for
+    endpoints that cost money or are abuse targets (e.g. paid AI providers).
+    """
     limit, window = parse_limit(spec)
     key = K.rate(bucket, subject.lower())
     try:
@@ -37,6 +44,11 @@ async def enforce_rate_limit(bucket: str, subject: str, spec: str) -> None:
         raise
     except Exception as exc:  # pragma: no cover - Redis outage
         log.error("rate_limit_unavailable", extra={"bucket": bucket, "error": str(exc)})
+        if fail_closed:
+            raise RateLimited(
+                "This feature is temporarily unavailable — please try again shortly",
+                retry_after=30,
+            ) from exc
 
 
 # --------------------------------------------------------------------------- login lockout
