@@ -6,6 +6,7 @@ and emergency lockdown controls for Winners Creek LMS.
 """
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -133,7 +134,7 @@ async def ops_login(payload: OpsLoginRequest, request: Request, response: Respon
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is suspended or disabled.")
 
         # Verify password with Argon2id
-        is_pw_valid = verify_password(admin_row["password_hash"], payload.password)
+        is_pw_valid = await asyncio.to_thread(verify_password, admin_row["password_hash"], payload.password)
         if not is_pw_valid:
             failed_count = admin_row["failed_login_attempts"] + 1
             lockout_time = None
@@ -226,7 +227,7 @@ async def ops_mfa_setup_initiate(payload: MfaSetupInitiateRequest, request: Requ
         if admin_row["status"] != "ACTIVE":
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is suspended or disabled.")
 
-        is_pw_valid = verify_password(admin_row["password_hash"], payload.password)
+        is_pw_valid = await asyncio.to_thread(verify_password, admin_row["password_hash"], payload.password)
         if not is_pw_valid:
             failed_count = admin_row["failed_login_attempts"] + 1
             lockout_time = None
@@ -393,7 +394,7 @@ async def ops_reauthenticate(
         if not row:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Admin record not found.")
 
-        if not verify_password(row["password_hash"], payload.password):
+        if not await asyncio.to_thread(verify_password, row["password_hash"], payload.password):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid re-authentication password.")
 
         if not verify_totp(row["mfa_secret"], payload.mfaCode):

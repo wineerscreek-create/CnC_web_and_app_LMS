@@ -7,6 +7,8 @@ invalidates existing sessions, and logout-all.
 """
 from __future__ import annotations
 
+import asyncio
+
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -290,7 +292,7 @@ async def signup(payload: SignupRequest, request: Request) -> dict[str, Any]:
             raise Conflict(f"A student with roll number '{payload.institutionId.strip()}' is already registered at {college.get('name', 'this institution')}.")
 
     avatar_color = f"#{abs(hash(email)) % 0xFFFFFF:06X}"
-    pwd_hash = hash_password(payload.password)
+    pwd_hash = await asyncio.to_thread(hash_password, payload.password)
 
     try:
         user_record = await UserRepository.create_user_with_profile(
@@ -506,7 +508,7 @@ async def activate_account(payload: dict[str, Any], request: Request) -> dict[st
         raise ValidationError("Activation token and a new password are required.")
 
     assert_password_policy(new_password)
-    user = await UserRepository.activate_user(token, hash_password(new_password))
+    user = await UserRepository.activate_user(token, await asyncio.to_thread(hash_password, new_password))
     if not user:
         raise ValidationError("Invalid or expired activation link. Please contact your administrator.")
 
@@ -543,7 +545,7 @@ async def login(payload: LoginRequest, request: Request, response: Response) -> 
 
     user = await _find_user_by_identifier(payload.identifier)
 
-    if not user or not verify_password(payload.password, user.get("passwordHash", "")):
+    if not user or not await asyncio.to_thread(verify_password, payload.password, user.get("passwordHash", "")):
         attempts = await rate_limit.record_failed_login(identifier)
         await write_security_event(
             kind="login_failed",
@@ -646,7 +648,7 @@ async def login(payload: LoginRequest, request: Request, response: Response) -> 
     )
     _set_refresh_cookie(response, tokens["refreshToken"], remember=payload.rememberMe)
 
-    rehash = hash_password(payload.password) if needs_rehash(user.get("passwordHash", "")) else None
+    rehash = await asyncio.to_thread(hash_password, payload.password) if needs_rehash(user.get("passwordHash", "")) else None
     await UserRepository.update_login_activity(user["_id"], ip=ip, rehash_password=rehash)
 
     await write_audit(
@@ -863,10 +865,10 @@ async def reset_password(
     if not user:
         raise ValidationError("This password reset link is invalid or has expired. Please request a new one.")
 
-    if verify_password(payload.password, user.get("password_hash", "")):
+    if await asyncio.to_thread(verify_password, payload.password, user.get("password_hash", "")):
         raise ValidationError("Choose a password you haven't used before")
 
-    await UserRepository.update_password(user["id"], hash_password(payload.password))
+    await UserRepository.update_password(user["id"], await asyncio.to_thread(hash_password, payload.password))
     await UserRepository.clear_password_reset_token(user["id"])
 
     revoked = await session_service.revoke_all_sessions(str(user["id"]), reason="password_reset")
@@ -903,13 +905,13 @@ async def change_password(
     payload: ChangePasswordRequest, ctx: ScopeContext = Depends(get_scope_context)
 ) -> dict[str, Any]:
     user = await UserRepository.get_by_id(ctx.user_id)
-    if not user or not verify_password(payload.currentPassword, user.get("password_hash", "")):
+    if not user or not await asyncio.to_thread(verify_password, payload.currentPassword, user.get("password_hash", "")):
         raise ValidationError("Your current password is incorrect")
     assert_password_policy(payload.password)
-    if verify_password(payload.password, user.get("password_hash", "")):
+    if await asyncio.to_thread(verify_password, payload.password, user.get("password_hash", "")):
         raise ValidationError("Choose a password you haven't used before")
 
-    await UserRepository.update_password(ctx.user_id, hash_password(payload.password))
+    await UserRepository.update_password(ctx.user_id, await asyncio.to_thread(hash_password, payload.password))
     await write_audit(
         ctx, action="update", entity_type="users", entity_id=ctx.user_id, detail="password changed"
     )
@@ -1147,11 +1149,11 @@ async def first_login_complete(
     if not user:
         raise Unauthenticated("Account not found")
 
-    if verify_password(payload.password, user.get("password_hash", "")):
+    if await asyncio.to_thread(verify_password, payload.password, user.get("password_hash", "")):
         raise ValidationError("Choose a password you haven't used before")
 
     # Atomic DB update enforcing must_change_password=TRUE and checking row count
-    new_hash = hash_password(payload.password)
+    new_hash = await asyncio.to_thread(hash_password, payload.password)
     updated = await UserRepository.complete_first_login_activation(
         user_id=user_id,
         personal_email=verified_email,
