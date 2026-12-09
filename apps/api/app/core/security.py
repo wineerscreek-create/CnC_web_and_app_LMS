@@ -163,6 +163,34 @@ def decode_token(token: str, *, expected_type: TokenType) -> dict[str, Any]:
     return payload
 
 
+# Quiz realtime tokens (student launch token, trainer monitor token).
+QUIZ_TOKEN_TYPE = "quiz_ws"
+QUIZ_TOKEN_ISSUER = "skillsharp-lms"
+QUIZ_TOKEN_AUDIENCE = "quiz-system"
+MONITOR_TOKEN_TTL_HOURS = 8
+
+
+def decode_quiz_ws_token(token: str) -> dict[str, Any]:
+    """Decode a quiz WebSocket token with full checks: signature, expiry, issuer,
+    audience and token type. Session checks are done separately by the caller."""
+    try:
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET,
+            algorithms=[settings.JWT_ALGORITHM],
+            audience=QUIZ_TOKEN_AUDIENCE,
+            issuer=QUIZ_TOKEN_ISSUER,
+            options={"require": ["exp", "iat", "sub", "aud", "iss"]},
+        )
+    except jwt.ExpiredSignatureError as exc:
+        raise Unauthenticated("Your session has expired") from exc
+    except jwt.InvalidTokenError as exc:
+        raise Unauthenticated("Invalid authentication token") from exc
+    if payload.get("typ") != QUIZ_TOKEN_TYPE:
+        raise Unauthenticated("Invalid authentication token")
+    return payload
+
+
 # --------------------------------------------------------------------------- misc
 def generate_otp(length: int = 6) -> str:
     return "".join(secrets.choice("0123456789") for _ in range(length))

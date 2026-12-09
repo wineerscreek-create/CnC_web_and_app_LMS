@@ -1,6 +1,7 @@
 """Production Live Class & Virtual Classroom endpoints and WebSocket signaling server."""
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
@@ -9,9 +10,10 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel, Field
+from starlette.websockets import WebSocketState
 
 from app.authz.context import ScopeContext
-from app.authz.guards import get_scope_context, require_role
+from app.authz.guards import get_scope_context, require_role, verify_ws_token_session
 from app.authz.roles import Role
 from app.core.errors import NotFound, RoleForbidden, ScopeForbidden, Unauthenticated
 from app.core.security import decode_token
@@ -311,7 +313,8 @@ class ConnectionManager:
     async def connect(
         self, room_id: str, peer_id: str, websocket: WebSocket, metadata: dict[str, Any]
     ) -> None:
-        await websocket.accept()
+        if websocket.client_state == WebSocketState.CONNECTING:
+            await websocket.accept()
         if room_id not in self.rooms:
             self.rooms[room_id] = {}
             self.meta[room_id] = {}
@@ -382,16 +385,22 @@ manager = ConnectionManager()
 async def websocket_endpoint(
     websocket: WebSocket,
     class_id: str,
-    token: str = Query(...),
 ) -> None:
-    """Real-time WebRTC mesh signaling, chat, participant status, and host controls."""
+    """Real-time WebRTC mesh signaling, chat, participant status, and host controls.
+
+    The access token is sent as the first message ``{"type": "auth", "token": ...}``
+    instead of the URL, so it never lands in proxy/access logs or browser history.
+    """
+    await websocket.accept()
     try:
-        payload = decode_token(token, expected_type="access")
-        user_id_raw = payload.get("sub")
-        user = await UserRepository.get_by_id(user_id_raw)
-        if not user or str(user.get("status", "")).upper() != "ACTIVE":
+        raw = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
+        auth_msg = json.loads(raw)
+        token = auth_msg.get("token") if isinstance(auth_msg, dict) else None
+        if not isinstance(auth_msg, dict) or auth_msg.get("type") != "auth" or not token:
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
+        payload = decode_token(token, expected_type="access")
+        user = await verify_ws_token_session(payload)
     except Exception:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return

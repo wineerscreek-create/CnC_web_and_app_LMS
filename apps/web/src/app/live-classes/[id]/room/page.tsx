@@ -167,12 +167,15 @@ export default function LiveClassRoomPage() {
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     // Use API port or current host
-    const wsUrl = `${protocol}//${window.location.hostname}:8000/api/v1/live-classes/ws/${classId}?token=${encodeURIComponent(token)}`;
+    // The token is sent as the first message, never in the URL (URLs end up in logs).
+    const wsUrl = `${protocol}//${window.location.hostname}:8000/api/v1/live-classes/ws/${classId}`;
 
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
+    const authToken = token;
 
     ws.onopen = () => {
+      ws.send(JSON.stringify({ type: 'auth', token: authToken }));
       console.log('[LiveClass] WebSocket signaling connected');
     };
 

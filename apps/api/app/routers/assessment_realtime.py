@@ -5,18 +5,25 @@ import asyncio
 import json
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 import jwt
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, status, Query
 from starlette.websockets import WebSocketState
 
 from app.authz.context import ScopeContext
-from app.authz.guards import require_role
+from app.authz.guards import require_role, verify_ws_token_session
 from app.authz.roles import Role
 from app.core.config import settings
 from app.core.errors import NotFound, ScopeForbidden, ValidationError
 from app.core.logging import get_logger
+from app.core.security import (
+    MONITOR_TOKEN_TTL_HOURS,
+    QUIZ_TOKEN_AUDIENCE,
+    QUIZ_TOKEN_ISSUER,
+    QUIZ_TOKEN_TYPE,
+    decode_quiz_ws_token,
+)
 from app.db.postgres import get_pg_connection
 from app.repositories.assignment_quiz_repo import QuizRepository, _safe_uuid, _parse_json_dict, _parse_json_list
 from app.websocket.assessment_ws import assessment_hub
@@ -79,14 +86,20 @@ async def get_monitor_token(
         )
         user_name = await conn.fetchval("SELECT name FROM users WHERE id = $1", _safe_uuid(ctx.user_id))
 
+    issued = datetime.now(timezone.utc)
+    expires = issued + timedelta(hours=MONITOR_TOKEN_TTL_HOURS)
     token_claims = {
         "sub": str(ctx.user_id),
         "name": user_name or "Trainer",
         "quiz_id": str(quiz["id"]),
         "role": "trainer",
         "type": "trainer",
-        "iss": "skillsharp-lms",
-        "aud": "quiz-system",
+        "typ": QUIZ_TOKEN_TYPE,
+        "sid": ctx.session_id,
+        "iss": QUIZ_TOKEN_ISSUER,
+        "aud": QUIZ_TOKEN_AUDIENCE,
+        "iat": int(issued.timestamp()),
+        "exp": int(expires.timestamp()),
     }
     monitor_token = jwt.encode(token_claims, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
     return {
@@ -758,12 +771,10 @@ async def assessment_websocket_endpoint(
         return
 
     try:
-        claims = jwt.decode(
-            token,
-            settings.JWT_SECRET,
-            algorithms=[settings.JWT_ALGORITHM],
-            options={"verify_aud": False},
-        )
+        # Signature, expiry, issuer, audience and token type ...
+        claims = decode_quiz_ws_token(token)
+        # ... plus the same session checks as REST (signed out, revoked, inactive account).
+        await verify_ws_token_session(claims)
     except Exception as exc:
         log.warning("ws_token_decode_failed", extra={"error": str(exc)})
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid token")

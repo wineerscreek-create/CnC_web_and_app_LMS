@@ -3516,6 +3516,8 @@ async def quiz_launch_token(quiz_id: str, ctx: ScopeContext = StudentCtx) -> dic
         "batch_name": user_info["batch_name"] if user_info else None,
         "role": "student",
         "type": "student",
+        "typ": "quiz_ws",
+        "sid": ctx.session_id,
         "iss": "skillsharp-lms",
         "aud": "quiz-system",
         "iat": int(issued.timestamp()),

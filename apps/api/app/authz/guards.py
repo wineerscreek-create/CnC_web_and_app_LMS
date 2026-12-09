@@ -46,6 +46,48 @@ async def _bearer_payload(request: Request) -> dict[str, Any]:
     return decode_token(raw_token, expected_type="access")
 
 
+async def verify_ws_token_session(payload: dict[str, Any]) -> dict[str, Any]:
+    """Apply the same session checks as ``get_scope_context`` to a WebSocket token.
+
+    Raises ``Unauthenticated`` unless the token's session is still live (not signed out,
+    not revoked) and the user account is ACTIVE. Returns the Postgres user row.
+    Fails closed: if Redis cannot be reached, the connection is refused.
+    """
+    user_id = str(payload.get("sub") or "")
+    session_id = str(payload.get("sid") or "")
+    jti = str(payload.get("jti") or "")
+    if not user_id or not session_id:
+        raise Unauthenticated("Invalid authentication token")
+
+    redis = get_redis()
+    try:
+        if jti and await redis.exists(K.denylist(jti)):
+            raise Unauthenticated("Your session has been signed out")
+        if not await redis.exists(K.session(user_id, session_id)):
+            raise Unauthenticated("Your session is no longer active")
+        revoked_at = await redis.get(K.user_revoked_at(user_id))
+        if revoked_at and int(revoked_at) > int(payload.get("iat", 0)):
+            raise Unauthenticated("Please sign in again")
+    except Unauthenticated:
+        raise
+    except Exception as exc:  # Redis outage must not silently grant access
+        raise Unauthenticated("Session store unavailable — please sign in again") from exc
+
+    from app.repositories.user_repo import UserRepository
+
+    try:
+        user = await UserRepository.get_by_id(user_id)
+    except Exception as exc:
+        raise Unauthenticated("Account not found") from exc
+    if not user:
+        raise Unauthenticated("Account not found")
+    if str(user.get("status", "")).upper() != "ACTIVE":
+        raise Unauthenticated("This account is not active")
+    if str(user.get("account_access_status") or "ACTIVE").upper() in ("FROZEN", "INACTIVE"):
+        raise Unauthenticated("This account is not active")
+    return user
+
+
 async def get_activation_context(request: Request) -> dict[str, Any]:
     """Dependency for first-login activation endpoints. Strictly requires typ='activation'."""
     header = request.headers.get("authorization", "")

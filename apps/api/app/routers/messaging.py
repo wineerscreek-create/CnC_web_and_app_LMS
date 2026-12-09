@@ -8,16 +8,16 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any
-import jwt
 from fastapi import APIRouter, Depends, Query, UploadFile, File, WebSocket, WebSocketDisconnect, status
 from starlette.websockets import WebSocketState
 
 from app.authz.context import ScopeContext
-from app.authz.guards import get_scope_context, require_role
+from app.authz.guards import get_scope_context, require_role, verify_ws_token_session
 from app.authz.roles import Role
 from app.core.config import settings
 from app.core.errors import NotFound, ScopeForbidden, ValidationError
 from app.core.logging import get_logger
+from app.core.security import decode_token
 from app.services.messaging_service import MessagingService
 from app.services.storage import get_storage
 from app.websocket.messaging_ws import messaging_hub
@@ -428,15 +428,13 @@ async def messaging_websocket(ws: WebSocket):
 
         token = auth_msg["token"]
         try:
-            payload = jwt.decode(
-                token,
-                settings.JWT_SECRET,
-                algorithms=[settings.JWT_ALGORITHM],
-                options={"verify_exp": True},
-            )
-            auth_user_id = str(payload.get("sub") or payload.get("user_id"))
-            auth_role = str(payload.get("role", "STUDENT")).upper()
-            auth_institution_id = str(payload.get("institution_id") or "")
+            # Same checks as REST: must be an access token, with a live session,
+            # not signed out / revoked, and an ACTIVE account. Role comes from the DB.
+            payload = decode_token(token, expected_type="access")
+            ws_user = await verify_ws_token_session(payload)
+            auth_user_id = str(ws_user["id"])
+            auth_role = str(ws_user.get("role") or "STUDENT").upper()
+            auth_institution_id = str(ws_user.get("institution_id") or "")
         except Exception as e:
             log.warning("WebSocket auth failed", extra={"error": str(e)})
             await ws.send_text(json.dumps({"type": "error", "message": "Invalid or expired token."}))
