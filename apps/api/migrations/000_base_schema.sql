@@ -580,11 +580,14 @@ INSERT INTO evaluation_parameters (code, pillar, label, description, max_score, 
 ON CONFLICT (code) DO NOTHING;
 
 -- ============================================================================
--- 25. INITIAL PLATFORM SUPER ADMIN SEED
+-- 25. INITIAL PLATFORM SUPER ADMIN SEED (REMOVED)
 -- ============================================================================
-INSERT INTO users (email, password_hash, name, role, status) VALUES
-('admin@eedilms.app', '$2b$12$K8/zG5oA1wB3rQ2xV4mOeOYj7eF2h9a3d4f5g6h7i8j9k0l1m2n3o', 'Platform Super Admin', 'SUPER_ADMIN', 'ACTIVE')
-ON CONFLICT (email) DO NOTHING;
+-- No account is seeded here. The former seed (admin@eedilms.app, with a
+-- committed password hash) was removed for security: on a new database it
+-- created an ACTIVE Super Admin whose email domain is not controlled by the
+-- platform. Migration 044 disables that row on databases that already have it.
+-- Existing databases are unaffected by this edit: the runner records applied
+-- migrations by file name and never re-runs 000.
 
 -- ============================================================================
 -- 26. GAMIFICATION & ADAPTIVE LEARNING ENGINE

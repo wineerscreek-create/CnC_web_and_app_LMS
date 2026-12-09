@@ -1262,7 +1262,10 @@ class ControlCenterRepository:
         async with get_pg_connection() as conn:
             async with conn.transaction():
                 if not admin_uuid:
-                    admin_uuid = await conn.fetchval("SELECT id FROM users WHERE role = 'SUPER_ADMIN' LIMIT 1")
+                    admin_uuid = await conn.fetchval(
+                        "SELECT id FROM users WHERE role = 'SUPER_ADMIN' AND status::text = 'ACTIVE' "
+                        "AND deleted_at IS NULL ORDER BY created_at LIMIT 1"
+                    )
                 if not admin_uuid:
                     admin_uuid = c_uuid
                 c = await conn.fetchrow(
