@@ -24,9 +24,13 @@ from app.authz.context import ScopeContext
 from app.authz.guards import require_role
 from app.authz.roles import Role
 from app.core.config import settings
-from app.core.errors import Conflict, NotFound, ValidationError
+from app.core.errors import Conflict, NotFound, ServiceUnavailable, ValidationError
 from app.db.postgres import get_pg_connection
-from app.services.storage import get_storage, Keys
+from app.core.logging import get_logger
+from app.services.media_service import persist_media_asset
+from app.services.storage import STORAGE_KEY_PREFIX, Keys, get_storage
+
+log = get_logger("app.trainer_profile")
 
 # Upload directory configuration
 TRAINER_STATIC_DIR = os.path.join(
@@ -44,6 +48,39 @@ def _parse_uuid(val: Any) -> UUID | None:
         return UUID(str(val))
     except (ValueError, TypeError, AttributeError):
         return None
+
+# Private files (resumes) are saved as STORAGE_KEY_PREFIX + object key and
+# turned into a short-lived download link when read. Older rows hold plain URLs.
+FILE_LINK_TTL_SECONDS = 3600
+
+
+async def resolve_file_url(value: str | None) -> str | None:
+    if not value or not value.startswith(STORAGE_KEY_PREFIX):
+        return value
+    key = value[len(STORAGE_KEY_PREFIX):]
+    try:
+        return await get_storage().signed_download_url(key, ttl=FILE_LINK_TTL_SECONDS)
+    except Exception as exc:
+        log.warning("trainer_file_link_failed", extra={"error": str(exc)})
+        return None
+
+
+async def _store_trainer_image(
+    conn: Any, ctx: ScopeContext, user_uuid: UUID, key: str, content: bytes, ext: str, image_type: str
+) -> str:
+    """Save a trainer image as a media asset and return its permanent /media URL."""
+    mime = "image/jpeg" if ext in {".jpg", ".jpeg"} else f"image/{ext.lstrip('.')}"
+    _, url = await persist_media_asset(
+        conn,
+        owner_id=user_uuid,
+        institution_id=_parse_uuid(getattr(ctx, "college_id", None)),
+        image_type=image_type,
+        storage_key=key,
+        content=content,
+        mime_type=mime,
+    )
+    return url
+
 
 TrainerCtx = Depends(require_role(Role.TRAINER))
 SuperAdminCtx = Depends(require_role(Role.SUPER_ADMIN))
@@ -213,7 +250,7 @@ async def get_my_trainer_profile(ctx: ScopeContext = TrainerCtx) -> dict[str, An
                 "bio": profile_dict.get("bio") or "",
                 "yearsExperience": float(profile_dict.get("years_experience") or 0.0),
                 "joiningYear": profile_dict.get("joining_year"),
-                "resumeUrl": profile_dict.get("resume_url"),
+                "resumeUrl": await resolve_file_url(profile_dict.get("resume_url")),
                 "teachingPhotoUrl": profile_dict.get("teaching_photo_url"),
                 "currentOrg": profile_dict.get("current_org") or "Winners Creek LMS",
                 "previousOrgs": list(profile_dict.get("previous_orgs") or []),
@@ -567,25 +604,12 @@ async def upload_trainer_photo(
 
     filename = f"trainer_{raw_user_id}_{uuid.uuid4().hex[:8]}{ext}"
 
-    photo_url = None
-    if settings.STORAGE_DRIVER == "s3":
-        try:
-            storage = get_storage()
-            content_type = "image/jpeg" if ext in {".jpg", ".jpeg"} else f"image/{ext.lstrip('.')}"
-            key = Keys.user_avatar(raw_user_id, filename)
-            await storage.put(key, content, content_type)
-            photo_url = await storage.signed_download_url(key, ttl=86400 * 7)
-        except Exception:
-            photo_url = None
-
-    if not photo_url:
-        filepath = os.path.join(TRAINER_STATIC_DIR, filename)
-        with open(filepath, "wb") as f:
-            f.write(content)
-        photo_url = f"/static/trainers/{filename}"
-
+    photo_url: str | None = None  # legacy non-Postgres mode keeps no file
     if settings.USE_POSTGRES and user_uuid:
         async with get_pg_connection() as conn:
+            photo_url = await _store_trainer_image(
+                conn, ctx, user_uuid, Keys.user_avatar(raw_user_id, filename), content, ext, "TRAINER_PHOTO"
+            )
             await conn.execute(
                 "UPDATE trainer_profiles SET profile_photo_url = $1, updated_at = NOW() WHERE user_id = $2",
                 photo_url,
@@ -644,21 +668,15 @@ async def upload_trainer_resume(
 
     filename = f"trainer_resume_{raw_user_id}_{uuid.uuid4().hex[:8]}.pdf"
 
-    resume_url = None
-    if settings.STORAGE_DRIVER == "s3":
-        try:
-            storage = get_storage()
-            key = f"trainers/resumes/{raw_user_id}/{filename}"
-            await storage.put(key, content, "application/pdf")
-            resume_url = await storage.signed_download_url(key, ttl=86400 * 7)
-        except Exception:
-            resume_url = None
-
-    if not resume_url:
-        filepath = os.path.join(TRAINER_STATIC_DIR, filename)
-        with open(filepath, "wb") as f:
-            f.write(content)
-        resume_url = f"/static/trainers/{filename}"
+    # Store the object key, not a signed link: signed links expire. A fresh,
+    # short-lived link is created each time the profile is read.
+    key = f"trainers/resumes/{raw_user_id}/{filename}"
+    try:
+        await get_storage().put(key, content, "application/pdf")
+    except Exception as exc:
+        log.error("trainer_resume_upload_failed", extra={"error": repr(exc)})
+        raise ServiceUnavailable("Could not save the resume right now. Please try again.") from exc
+    resume_url = f"{STORAGE_KEY_PREFIX}{key}"
 
     if settings.USE_POSTGRES and user_uuid:
         async with get_pg_connection() as conn:
@@ -680,7 +698,7 @@ async def upload_trainer_resume(
         "success": True,
         "message": "Resume uploaded successfully.",
         "data": {
-            "resumeUrl": resume_url,
+            "resumeUrl": await resolve_file_url(resume_url),
             "fileName": file.filename or filename,
         },
     }
@@ -714,25 +732,12 @@ async def upload_trainer_teaching_photo(
 
     filename = f"trainer_teaching_{raw_user_id}_{uuid.uuid4().hex[:8]}{ext}"
 
-    photo_url = None
-    if settings.STORAGE_DRIVER == "s3":
-        try:
-            storage = get_storage()
-            content_type = "image/jpeg" if ext in {".jpg", ".jpeg"} else f"image/{ext.lstrip('.')}"
-            key = f"trainers/teaching/{raw_user_id}/{filename}"
-            await storage.put(key, content, content_type)
-            photo_url = await storage.signed_download_url(key, ttl=86400 * 7)
-        except Exception:
-            photo_url = None
-
-    if not photo_url:
-        filepath = os.path.join(TRAINER_STATIC_DIR, filename)
-        with open(filepath, "wb") as f:
-            f.write(content)
-        photo_url = f"/static/trainers/{filename}"
-
+    photo_url: str | None = None  # legacy non-Postgres mode keeps no file
     if settings.USE_POSTGRES and user_uuid:
         async with get_pg_connection() as conn:
+            photo_url = await _store_trainer_image(
+                conn, ctx, user_uuid, f"trainers/teaching/{raw_user_id}/{filename}", content, ext, "TRAINER_TEACHING"
+            )
             await conn.execute(
                 "UPDATE trainer_profiles SET teaching_photo_url = $1, updated_at = NOW() WHERE user_id = $2",
                 photo_url,

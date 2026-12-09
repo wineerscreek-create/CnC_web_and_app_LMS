@@ -66,14 +66,25 @@ async def test_trainer_upload_resume_and_photo(trainer):
     res_resp = await trainer.post("/trainer/profile/resume", files=files)
     assert res_resp.status_code == 200, res_resp.text
     assert "resumeUrl" in res_resp.json()["data"]
-    assert res_resp.json()["data"]["resumeUrl"].endswith(".pdf")
+    # The API stores the object key and returns a fresh, short-lived link to it.
+    resume_link = res_resp.json()["data"]["resumeUrl"]
+    assert resume_link and "/files/signed?token=" in resume_link
+    download = await trainer.get(resume_link.removeprefix("/api/v1"))
+    assert download.status_code == 200, download.text
+    assert download.content == pdf_bytes
+    profile = (await trainer.get("/trainer/profile")).json()["data"]
+    assert "/files/signed?token=" in profile["resumeUrl"]
 
     # Test teaching photo upload
     png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4"
     photo_files = {"file": ("classroom.png", png_bytes, "image/png")}
     photo_resp = await trainer.post("/trainer/profile/teaching-photo", files=photo_files)
     assert photo_resp.status_code == 200, photo_resp.text
-    assert "teachingPhotoUrl" in photo_resp.json()["data"]
+    photo_link = photo_resp.json()["data"]["teachingPhotoUrl"]
+    assert photo_link.startswith("/api/v1/media/")
+    image = await trainer.get(photo_link.removeprefix("/api/v1"))
+    assert image.status_code == 200
+    assert image.content == png_bytes
 
 
 async def test_super_admin_testimonial_approval_and_public_showcase(super_admin, trainer):

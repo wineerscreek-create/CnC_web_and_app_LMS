@@ -23,7 +23,11 @@ log = get_logger("app.storage")
 
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 ALLOWED_PREFIXES = ("students/", "assignments/", "reports/", "certificates/", "imports/")
-ALLOWED_PREFIXES = ("students/", "assignments/", "reports/", "certificates/", "imports/", "ebooks/", "banners/", "avatars/")
+ALLOWED_PREFIXES = ("students/", "assignments/", "reports/", "certificates/", "imports/", "ebooks/", "banners/", "avatars/", "trainers/", "proctoring/")
+
+# A database column that holds "storage-key:<object key>" points at a private
+# object in storage (not at a URL). Readers turn it into a short-lived link.
+STORAGE_KEY_PREFIX = "storage-key:"
 
 
 # --------------------------------------------------------------------------- key builders
