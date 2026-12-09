@@ -77,7 +77,7 @@ pip install -r requirements.txt
 export DATABASE_URL=postgresql://postgres:postgres@localhost:5433/cnc
 export MIGRATION_DATABASE_URL=$DATABASE_URL REDIS_URL=redis://localhost:6380/0 ENV=test PYTHONPATH=.
 python -m app.db.postgres                                  # apply all migrations
-python -m pytest -p tests.shared_fixtures -o asyncio_default_fixture_loop_scope=function tests/ --ignore=tests/test_quiz_lms_integration.py
+python -m pytest -p tests.shared_fixtures -o asyncio_default_fixture_loop_scope=function -m "not production_data" tests/ --ignore=tests/test_quiz_lms_integration.py
 ```
 
 The tests add test users and data to that local database. Run

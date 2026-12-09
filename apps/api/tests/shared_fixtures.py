@@ -28,6 +28,14 @@ SECOND_INSTITUTION_ID = uuid.UUID("5a1ba6f9-bc13-444b-8801-6abd2c4a9b01")
 BASELINE_DEPARTMENT_CODE = "TEST-BASE-DEPT"
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "production_data: checks records that exist only in a real production database "
+        "(e.g. Arya College accounts). CI deselects them with -m 'not production_data'.",
+    )
+
+
 @pytest.fixture(autouse=True)
 def _fresh_redis_client():
     """pytest-asyncio gives every test its own event loop. A Redis client cached by

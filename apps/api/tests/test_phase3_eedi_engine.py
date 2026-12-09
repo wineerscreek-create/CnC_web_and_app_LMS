@@ -8,6 +8,7 @@ from app.services.eedi_performance_service import EediPerformanceService
 
 
 @pytest.mark.asyncio
+@pytest.mark.production_data  # needs the real evaluation records; skipped in CI
 async def test_phase3_existing_evaluations_preserved_and_accessible():
     """Verifies existing 91 evaluations and their pillar/parameter scores remain intact after Migration 042."""
     async with get_pg_connection() as conn:

@@ -84,9 +84,11 @@ jobs:
           test "$expected" = "$applied"
       - name: Run backend tests
         # test_quiz_lms_integration.py needs a local conftest.py that is not in the repo.
+        # production_data tests check real production records, so they cannot pass on an empty database.
         run: >-
           python -m pytest -p tests.shared_fixtures
           -o asyncio_default_fixture_loop_scope=function
+          -m "not production_data"
           -W ignore tests/
           --ignore=tests/test_quiz_lms_integration.py
           -rfE

@@ -109,6 +109,7 @@ async def test_super_admin_testimonial_approval_and_public_showcase(super_admin,
     assert revoke_resp.json()["data"]["isTestimonialApproved"] is False
 
 
+@pytest.mark.production_data  # needs real Arya College accounts; skipped in CI
 async def test_arya_password_reset_and_must_change_enforcement():
     """Verify Arya College reset accounts have valid Argon2id hashes, must_change_password=True, and non-Arya untouched."""
     INSTITUTION_ID = "39a363c8-635a-4a0b-b9c0-d0c51529774f"
@@ -166,6 +167,7 @@ async def test_arya_password_reset_and_must_change_enforcement():
             assert verify_password("gauravjangid@cs27", u["password_hash"])
 
 
+@pytest.mark.production_data  # needs real Arya College accounts; skipped in CI
 async def test_backend_must_change_password_enforcement(client):
     """A user with must_change_password=True can log in, but is blocked with HTTP 403 from protected endpoints until password is changed."""
     # Test login with email prefix as identifier
