@@ -24,6 +24,7 @@ import time
 import uuid
 from datetime import datetime, timezone, timedelta
 import pytest
+import pytest_asyncio
 
 from app.db.postgres import get_pg_connection
 from app.core.errors import BusinessRuleViolation, ScopeForbidden
@@ -33,6 +34,36 @@ from app.repositories.assignment_quiz_repo import QuizRepository
 from app.websocket.assessment_ws import assessment_hub
 from app.routers.assessment_realtime import get_assessment_monitor_data
 
+
+# Test data: these tests pick "any trainer/admin" and "any student" from the
+# database. They used to rely on the hard-coded admin@eedilms.app seed, which
+# was removed (Phase 0.1), so make sure a test-only trainer and student exist.
+@pytest_asyncio.fixture(autouse=True)
+async def _ensure_trainer_and_student():
+    async with get_pg_connection() as conn:
+        has_trainer = await conn.fetchval(
+            "SELECT 1 FROM users WHERE role IN ('TRAINER', 'ADMIN', 'SUPER_ADMIN') LIMIT 1"
+        )
+        has_student = await conn.fetchval("SELECT 1 FROM users WHERE role = 'STUDENT' LIMIT 1")
+        if has_trainer and has_student:
+            return
+        inst_id = await conn.fetchval("SELECT id FROM institutions WHERE code = 'TEST-FIXTURE-INST'")
+        if not inst_id:
+            inst_id = await conn.fetchval(
+                "INSERT INTO institutions (name, code) VALUES ('Test Fixture Institute', 'TEST-FIXTURE-INST') RETURNING id"
+            )
+        if not has_trainer:
+            await conn.execute(
+                "INSERT INTO users (email, password_hash, name, role, status, institution_id) "
+                "VALUES ($1, 'not-a-real-hash', 'Fixture Trainer', 'TRAINER', 'ACTIVE', $2)",
+                f"fixture-trainer-{uuid.uuid4().hex[:8]}@example.test", inst_id,
+            )
+        if not has_student:
+            await conn.execute(
+                "INSERT INTO users (email, password_hash, name, role, status, institution_id) "
+                "VALUES ($1, 'not-a-real-hash', 'Fixture Student', 'STUDENT', 'ACTIVE', $2)",
+                f"fixture-student-{uuid.uuid4().hex[:8]}@example.test", inst_id,
+            )
 
 def make_ctx(user_id, role: Role, college_id=None) -> ScopeContext:
     return ScopeContext(
