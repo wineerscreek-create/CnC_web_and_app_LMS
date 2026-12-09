@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "test": "node --test src/tests/mailer.test.js"
+    "test": "node --test src/tests/mailer.test.js src/tests/auth.test.js"
   },
   "engines": {
     "node": ">=20.0.0"

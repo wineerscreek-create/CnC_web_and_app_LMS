@@ -22,6 +22,7 @@ require("dotenv").config();
 const express = require("express");
 const { sendVerificationEmail, sendPasswordResetEmail, maskEmail } = require("./mailer");
 const { sendViaMailjet } = require("./mailjet");
+const { apiKeyMatches } = require("./auth");
 
 const app = express();
 app.use(express.json());
@@ -47,7 +48,7 @@ function requireApiKey(req, res, next) {
   const authHeader = req.headers["authorization"] || "";
   const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
 
-  if (!token || token !== API_KEY) {
+  if (!apiKeyMatches(token, API_KEY)) {
     console.warn(
       JSON.stringify({
         level: "warn",
