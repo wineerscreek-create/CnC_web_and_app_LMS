@@ -157,6 +157,7 @@ apps/web/e2e/
 **/*.test.ts
 !apps/web/src/lib/quiz/*.test.ts
 !apps/web/src/lib/messaging/*.test.ts
+!apps/web/src/lib/ws-url.test.ts
 **/*.test.tsx
 **/*.spec.ts
 **/*.spec.tsx

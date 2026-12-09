@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { liveClassApi, LiveClass } from '@/lib/api/live-classroom';
 import { api, getAccessToken } from '@/lib/api';
+import { getWsUrl } from '@/lib/ws-url';
 import { WinnersCreekLogo } from '@/components/ui/WinnersCreekLogo';
 
 interface PeerMeta {
@@ -165,10 +166,8 @@ export default function LiveClassRoomPage() {
       return;
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    // Use API port or current host
     // The token is sent as the first message, never in the URL (URLs end up in logs).
-    const wsUrl = `${protocol}//${window.location.hostname}:8000/api/v1/live-classes/ws/${classId}`;
+    const wsUrl = getWsUrl(`/live-classes/ws/${classId}`);
 
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;

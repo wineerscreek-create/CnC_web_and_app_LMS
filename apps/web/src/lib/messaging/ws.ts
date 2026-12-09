@@ -10,47 +10,10 @@
  */
 
 import { getAccessToken } from '@/lib/api';
+import { getWsUrl } from '@/lib/ws-url';
 
 export function getMessagingWsUrl(): string {
-  // 1. Explicit WS override
-  if (process.env.NEXT_PUBLIC_WS_URL) {
-    const base = process.env.NEXT_PUBLIC_WS_URL.replace(/\/+$/, '');
-    return `${base}/api/v1/messaging/ws`;
-  }
-
-  // 2. Derive from explicit API URL if configured
-  if (process.env.NEXT_PUBLIC_API_URL) {
-    try {
-      const url = new URL(process.env.NEXT_PUBLIC_API_URL);
-      const wsProtocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-      const cleanPath = url.pathname.replace(/\/+$/, '');
-      const apiPrefix = cleanPath.endsWith('/api/v1') ? cleanPath : `${cleanPath}/api/v1`;
-      return `${wsProtocol}//${url.host}${apiPrefix}/messaging/ws`;
-    } catch {
-      // ignore parse error and proceed
-    }
-  }
-
-  // 3. Browser environment heuristics
-  if (typeof window !== 'undefined') {
-    const hostname = window.location.hostname;
-    const isLocal =
-      hostname === 'localhost' ||
-      hostname === '127.0.0.1' ||
-      hostname.startsWith('192.168.') ||
-      hostname.startsWith('10.') ||
-      hostname.endsWith('.local');
-
-    if (isLocal) {
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      return `${protocol}//${hostname}:8000/api/v1/messaging/ws`;
-    }
-
-    // 4. Production fallback (Render backend)
-    return `wss://cnc-backend-qzmb.onrender.com/api/v1/messaging/ws`;
-  }
-
-  return 'ws://localhost:8000/api/v1/messaging/ws';
+  return getWsUrl('/messaging/ws');
 }
 
 export type MessagingWsEventCallback = (payload: {
