@@ -298,7 +298,9 @@ async def test_abandonment_detection_lifecycle():
         )
         assert row_sub["completed_at"] is not None
         assert row_sub["submission_reason"] == "ABANDONMENT_TIMEOUT"
-        assert row_sub["candidate_status"] == "ABANDONED"
+        # Since the Nov 25 status redesign an abandonment timeout is an automatic
+        # submission: candidate_status AUTO_SUBMITTED, reason ABANDONMENT_TIMEOUT.
+        assert row_sub["candidate_status"] == "AUTO_SUBMITTED"
         assert row_sub["score"] == 5
 
 

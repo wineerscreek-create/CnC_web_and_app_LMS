@@ -261,21 +261,24 @@ async def test_scenario_05_disconnect_shows_disconnected_reconnect_resumes():
         assessment_hub.student_states[q_str][s_uid]["last_seen"] = time.time() - 35
         assessment_hub.student_states[q_str][s_uid]["online"] = False
 
-        # Monitor query should show DISCONNECTED
+        # Monitor query shows the offline candidate as SUBMISSION_PROCESSING
+        # (the Nov 25 status redesign replaced DISCONNECTED with this state)
         mon_data = await get_assessment_monitor_data(q_str, t_ctx)
         cands = {c["session_id"]: c for c in mon_data["data"]["students"]}
         assert s_uid in cands
-        assert cands[s_uid]["candidate_status"] == "DISCONNECTED"
+        assert cands[s_uid]["candidate_status"] == "SUBMISSION_PROCESSING"
         assert cands[s_uid]["online"] is False
         assert cands[s_uid]["stale"] is True
 
-        # Reconnect (new heartbeat within 5 seconds)
+        # Reconnect within the grace window. The WebSocket reconnect handler clears the
+        # persisted connection-loss grace deadline; do the same here, then a fresh heartbeat.
+        await QuizRepository.cancel_connection_loss_on_reconnect(q_str, s_uid)
         assessment_hub.student_states[q_str][s_uid]["last_seen"] = time.time()
         assessment_hub.student_states[q_str][s_uid]["online"] = True
 
         mon_data_reconnected = await get_assessment_monitor_data(q_str, t_ctx)
         cands_recon = {c["session_id"]: c for c in mon_data_reconnected["data"]["students"]}
-        assert cands_recon[s_uid]["candidate_status"] == "IN_PROGRESS"
+        assert cands_recon[s_uid]["candidate_status"] == "ACTIVE"  # monitor's name for an online in-progress candidate
         assert cands_recon[s_uid]["online"] is True
 
 

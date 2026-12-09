@@ -272,9 +272,12 @@ async def test_timed_question_settings_validation_and_reveal():
             uuid.UUID(quiz_id), uuid.UUID(str(student_id))
         )
 
-    # In reveal phase: saving/changing answer is locked and must fail
+    # In reveal phase the answer is locked: re-sending the same answer is an
+    # idempotent no-op (safe for network retries), and changing it must fail.
+    same = await QuizRepository.save_student_draft_answer(student_ctx, quiz_id, "q-1", "B")
+    assert same["isLocked"] is True and same["status"] == "locked"
     with pytest.raises(BusinessRuleViolation):
-        await QuizRepository.save_student_draft_answer(student_ctx, quiz_id, "q-1", "B")
+        await QuizRepository.save_student_draft_answer(student_ctx, quiz_id, "q-1", "A")
 
     # In reveal phase: reveal is permitted
     reveal_data = await QuizRepository.get_question_reveal(student_ctx, quiz_id, "q-1")

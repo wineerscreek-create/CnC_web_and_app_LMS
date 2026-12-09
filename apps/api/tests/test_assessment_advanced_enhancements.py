@@ -200,12 +200,15 @@ async def test_answer_reveal_in_fixed_total_and_per_question_modes():
         with pytest.raises((ScopeForbidden, BusinessRuleViolation)):
             await QuizRepository.get_question_reveal(mock_student_ctx, str(ft_quiz_id), "q1")
 
-        # Save draft answer (locks question)
+        # Save and lock the answer. In FIXED_TOTAL mode a plain draft save stays
+        # editable; the student locks it explicitly (lock=True), and only a locked
+        # answer may be revealed.
         save_res = await QuizRepository.save_student_draft_answer(
             ctx=mock_student_ctx,
             quiz_id=str(ft_quiz_id),
             question_id="q1",
             answer="A",
+            lock=True,
         )
         assert save_res["saved"] is True
 

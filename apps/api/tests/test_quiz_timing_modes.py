@@ -86,12 +86,14 @@ async def test_fixed_total_mode_lifecycle_and_locks():
         assert ts["question_duration"] is None
         assert ts["phase_remaining_seconds"] is None
 
-        # 3. Save draft answer for Question 1
+        # 3. Save and lock the answer for Question 1. In FIXED_TOTAL mode a plain
+        # draft save stays editable; the student locks it explicitly (lock=True).
         save_res = await QuizRepository.save_student_draft_answer(
             ctx=mock_student_ctx,
             quiz_id=str(quiz_id),
             question_id="q1",
             answer="A",
+            lock=True,
         )
         assert save_res["saved"] is True
 

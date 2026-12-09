@@ -429,8 +429,9 @@ async def test_tenant_isolation_and_retake_attempt_snapshots():
         assert a_res.status_code == 200
         a_wb = load_workbook(io.BytesIO(a_res.content))
         
-        # Verify attempt isolation: 2 attempts by same student
-        assert a_wb["Results"].max_row == 3  # Header + 2 attempts
+        # Two attempts by the same student export as ONE canonical row
+        # (one row per student per batch since the Nov 25 export de-duplication)
+        assert a_wb["Results"].max_row == 2  # Header + 1 student
 
         # Verify corrupted image was safely caught and rendered as 'Image error' without crashing export
         cam_sheet = a_wb["Camera Snapshots"]
@@ -445,5 +446,6 @@ async def test_tenant_isolation_and_retake_attempt_snapshots():
                 break
         assert found_render_error, "Corrupted snapshot must gracefully set 'Image error'"
 
-        # Verify valid image from attempt 1 was embedded
-        assert len(cam_sheet._images) >= 1
+        # Only the exported (canonical, latest) attempt's snapshots are included. Its
+        # only snapshot is the corrupt one, so attempt 1's valid image is not embedded.
+        assert len(cam_sheet._images) == 0
