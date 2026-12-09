@@ -464,7 +464,8 @@ class AssessmentHub:
             is_stale = is_online and last_seen_sec >= 20
 
             # Authoritative candidate status calculation
-            raw_status = s.get("status", "in_progress")
+            # handle_submit stores upper-case statuses (e.g. "SUBMITTED"); compare case-insensitively.
+            raw_status = str(s.get("status") or "in_progress").lower()
             if raw_status in ("submitted", "completed", "auto_submitted", "abandoned"):
                 cand_status = raw_status.upper()
             elif s.get("abandonment_warning"):
@@ -511,7 +512,7 @@ class AssessmentHub:
         for uid, snap in self.latest_snapshots.get(quiz_id, {}).items():
             state = self.student_states.get(quiz_id, {}).get(uid, {})
             # Exclude students who are submitted or abandoned
-            if state.get("status") in ("submitted", "completed", "auto_submitted", "abandoned"):
+            if str(state.get("status") or "").lower() in ("submitted", "completed", "auto_submitted", "abandoned"):
                 continue
             active[uid] = snap
         return active

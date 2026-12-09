@@ -137,13 +137,18 @@ async def test_assessment_hub_warning_and_submission_events():
     assert state["warnings"] == 2
 
     # Submit event
-    await hub.handle_submit(quiz_id, student_id, {"score": 85, "passed": True})
+    # Real callers pass candidate_status in upper case (e.g. "SUBMITTED")
+    await hub.handle_submit(quiz_id, student_id, {"score": 85, "passed": True, "candidate_status": "SUBMITTED"})
     sub_evt = json.loads(trainer_ws.sent[1])
     assert sub_evt["event"] == "submit"
     assert sub_evt["data"]["result"]["score"] == 85
 
     state = hub.get_monitor_data(quiz_id)[0]
     assert state["status"] == "submitted"
+    assert state["candidate_status"] == "SUBMITTED"
+    # A submitted student's late camera frame must not appear among live snapshots
+    hub.latest_snapshots.setdefault(quiz_id, {})[student_id] = {"image": "late-frame"}
+    assert student_id not in hub.get_latest_snapshots(quiz_id)
 
 
 def test_launch_and_monitor_token_claims():
