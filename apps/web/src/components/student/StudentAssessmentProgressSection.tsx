@@ -46,6 +46,7 @@ export function StudentAssessmentProgressSection({
 
   // 2. Assessment History State
   const [reportsLoading, setReportsLoading] = React.useState(true);
+  const [reportsError, setReportsError] = React.useState<string | null>(null);
   const [reports, setReports] = React.useState<any[]>([]);
   const [totalCount, setTotalCount] = React.useState(0);
   const [page, setPage] = React.useState(1);
@@ -61,7 +62,7 @@ export function StudentAssessmentProgressSection({
     try {
       setSummaryLoading(true);
       const res = await api.get<any>('/student/progress/assessment-summary');
-      setSummary(res.data);
+      setSummary(res?.data ?? res ?? null);
     } catch {
       // Graceful fallback
     } finally {
@@ -73,19 +74,28 @@ export function StudentAssessmentProgressSection({
   const fetchReports = React.useCallback(async () => {
     try {
       setReportsLoading(true);
+      setReportsError(null);
       const params: Record<string, string | number | boolean | undefined | null> = {
-        limit,
-        offset: (page - 1) * limit,
+        page,
+        pageSize: limit,
       };
       if (searchTerm.trim()) params.search = searchTerm.trim();
-      if (startDate) params.start_date = startDate;
-      if (endDate) params.end_date = endDate;
+      if (startDate) params.startDate = startDate;
+      if (endDate) params.endDate = `${endDate}T23:59:59.999Z`;
 
       const res = await api.get<any>('/student/assessment-reports', params);
-      setReports(res.data?.items || []);
-      setTotalCount(res.data?.total || 0);
-    } catch {
-      // Graceful fallback
+      const items = Array.isArray(res?.items)
+        ? res.items
+        : Array.isArray(res?.data?.items)
+        ? res.data.items
+        : [];
+      const total = res?.pagination?.total ?? res?.data?.total ?? items.length;
+      setReports(items);
+      setTotalCount(Number(total) || 0);
+    } catch (err: any) {
+      setReports([]);
+      setTotalCount(0);
+      setReportsError(err?.message || 'Unable to load assessment reports.');
     } finally {
       setReportsLoading(false);
     }
@@ -372,6 +382,12 @@ export function StudentAssessmentProgressSection({
                       Loading assessment transcripts...
                     </Td>
                   </Tr>
+                ) : reportsError ? (
+                  <Tr>
+                    <Td colSpan={8} className="py-12 text-center text-xs text-rose-500">
+                      {reportsError}
+                    </Td>
+                  </Tr>
                 ) : reports.length === 0 ? (
                   <Tr>
                     <Td colSpan={8} className="py-12 text-center text-xs text-muted-foreground">
@@ -382,6 +398,7 @@ export function StudentAssessmentProgressSection({
                   reports.map((rep) => {
                     const isPassed = rep.resultStatus === 'PASSED';
                     const isHighlighted = rep.id === selectedReportId;
+                    const warningCount = Number(rep.warningCount ?? rep.warningsCount ?? 0);
 
                     return (
                       <Tr
@@ -395,7 +412,7 @@ export function StudentAssessmentProgressSection({
                           <span className="line-clamp-1">{rep.assessmentTitle}</span>
                         </Td>
                         <Td className="text-xs text-muted-foreground">
-                          {formatDate(rep.completedAt)}
+                          {formatDate(rep.submittedAt || rep.completedAt || rep.assessmentDate)}
                         </Td>
                         <Td className="text-xs font-mono text-muted-foreground">
                           #{rep.attemptNumber || 1}
@@ -415,10 +432,10 @@ export function StudentAssessmentProgressSection({
                           </Badge>
                         </Td>
                         <Td>
-                          {rep.warningsCount > 0 ? (
+                          {warningCount > 0 ? (
                             <span className="flex items-center gap-1 text-[11px] font-semibold text-amber-600 dark:text-amber-400">
                               <ShieldAlert className="size-3.5" />
-                              {rep.warningsCount}
+                              {warningCount} warning{warningCount === 1 ? '' : 's'}
                             </span>
                           ) : (
                             <span className="flex items-center gap-1 text-[11px] text-muted-foreground">

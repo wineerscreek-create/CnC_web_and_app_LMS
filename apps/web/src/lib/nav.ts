@@ -153,6 +153,7 @@ const SUPER_ADMIN: NavGroup[] = [
       { label: 'Resources', href: '/super-admin/ebooks', icon: BookOpen },
       { label: 'Feedback & Testimonials', href: '/super-admin/feedback', icon: MessageSquare },
       { label: 'EEDI Performance', href: '/super-admin/eedi', icon: BarChart3 },
+      { label: 'Conducted Quizzes', href: '/super-admin/assessments', icon: ClipboardList },
       { label: 'Payments & Revenue', href: '/super-admin/payments', icon: CreditCard },
     ],
   },

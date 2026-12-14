@@ -4,6 +4,7 @@ import { FileDown, Info, Layers, RefreshCw } from 'lucide-react';
 import * as React from 'react';
 import { toast } from 'sonner';
 
+import { ConductedQuizzesPanel } from '@/components/quiz/ConductedQuizzesPanel';
 import { PageHeader } from '@/components/shared/page-header';
 import { ReportDownload } from '@/components/shared/misc';
 import { StatCard } from '@/components/shared/stat-card';
@@ -282,6 +283,13 @@ export default function AdminReportsPage() {
           {(data) => <ReportDownload jobs={data.items} emptyLabel="No reports generated yet" />}
         </AsyncSection>
       </Card>
+
+      <ConductedQuizzesPanel
+        listEndpoint="/admin/conducted-quizzes"
+        resultsEndpointBase="/admin/conducted-quizzes"
+        title="Institution Conducted Quizzes"
+        subtitle="All quizzes, attempts, and assessment reports within your institution."
+      />
     </GlobalPageBackground>
   );
 }

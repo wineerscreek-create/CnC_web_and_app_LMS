@@ -8,6 +8,7 @@ import {
   StackedDistribution,
   attendanceColor,
 } from '@/components/charts';
+import { ConductedQuizzesPanel } from '@/components/quiz/ConductedQuizzesPanel';
 import { DataTable, type Column } from '@/components/shared/data-table';
 import { FilterBar } from '@/components/shared/filter-bar';
 import { PageHeader } from '@/components/shared/page-header';
@@ -243,6 +244,14 @@ export default function HodAssessmentsPage() {
           />
         </CardBody>
       </Card>
+
+      <ConductedQuizzesPanel
+        listEndpoint="/hod/conducted-quizzes"
+        resultsEndpointBase="/hod/conducted-quizzes"
+        title="Department Conducted Quizzes"
+        subtitle="Quizzes assigned to or attempted by students in your department."
+        preloadedQuizzes={analytics?.conductedQuizzes}
+      />
     </>
   );
 }

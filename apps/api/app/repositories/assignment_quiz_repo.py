@@ -408,18 +408,32 @@ class QuizRepository:
                 """
                 SELECT q.id, q.title, q.kind, q.duration_minutes, q.max_score,
                        q.opens_at, q.closes_at, q.questions, q.settings, q.quiz_code,
+                       q.status AS quiz_status, q.manually_ended,
                        qa.id as attempt_id, qa.score as my_score, qa.completed_at, qa.passed,
                        qa.percentage, qa.status as attempt_status, qa.candidate_status, qa.is_recovered
                 FROM quizzes q
                 LEFT JOIN quiz_attempts qa ON qa.quiz_id = q.id AND qa.student_user_id = $1
-                WHERE q.status = 'active'
-                  AND q.deleted_at IS NULL
+                WHERE q.deleted_at IS NULL
+                  AND (
+                    q.status IN ('active', 'completed')
+                    OR qa.id IS NOT NULL
+                  )
                   AND (
                     -- Explicitly assigned to the student's batch via quiz_batch_assignments
                     EXISTS (
                         SELECT 1 FROM quiz_batch_assignments qba
-                        WHERE qba.quiz_id = q.id AND qba.batch_id = $2 AND UPPER(qba.status) = 'ACTIVE'
+                        WHERE qba.quiz_id = q.id
+                          AND UPPER(COALESCE(qba.status, 'ACTIVE')) = 'ACTIVE'
+                          AND (
+                              qba.batch_id = $2
+                              OR qba.batch_id IN (
+                                  SELECT e.batch_id FROM enrollments e
+                                  WHERE e.participant_user_id = $1 AND e.batch_id IS NOT NULL
+                              )
+                          )
                     )
+                    -- Preserve historical visibility for quizzes the student already attempted
+                    OR qa.id IS NOT NULL
                     -- Fallback for legacy quizzes without quiz_batch_assignments
                     OR (
                         NOT EXISTS (SELECT 1 FROM quiz_batch_assignments qba WHERE qba.quiz_id = q.id)
@@ -438,14 +452,15 @@ class QuizRepository:
             closes = r["closes_at"]
             is_done = bool(r["completed_at"] or r["attempt_status"] == "completed" or (r["candidate_status"] in ("COMPLETED", "SUBMITTED", "OFFLINE_SUBMITTED", "AUTO_SUBMITTED", "ABANDONED") and not r["is_recovered"]))
             can_resume = bool(r["attempt_id"] and not is_done and (r["attempt_status"] == "in_progress" or r["candidate_status"] in ("IN_PROGRESS", "DISCONNECTED") or r["is_recovered"]))
+            is_ended = bool(r["manually_ended"] or (r["quiz_status"] or "").lower() == "completed")
 
             if is_done:
                 state = "completed"
-            elif can_resume:
+            elif can_resume and not is_ended:
                 state = "in_progress"
             elif opens and opens > now:
                 state = "upcoming"
-            elif closes and closes < now:
+            elif is_ended or (closes and closes < now):
                 state = "closed"
             else:
                 state = "available"
@@ -2019,6 +2034,9 @@ class QuizRepository:
         b_uuid = _safe_uuid(batch_id)
         inst_uuid = _safe_uuid(ctx.college_id)
 
+        is_admin_or_super = ctx.role in (Role.ADMIN, Role.SUPER_ADMIN)
+        is_super = ctx.role == Role.SUPER_ADMIN
+
         async with get_pg_connection() as conn:
             rows = await conn.fetch(
                 """
@@ -2033,20 +2051,29 @@ class QuizRepository:
                 FROM quizzes q
                 WHERE q.deleted_at IS NULL
                   AND (
-                    q.creator_trainer_id = $1
+                    ($4::boolean AND ($5::boolean OR q.institution_id = $3))
+                    OR q.creator_trainer_id = $1
                     OR EXISTS (
                         SELECT 1 FROM quiz_batch_assignments qba
                         JOIN batch_trainers bt ON bt.batch_id = qba.batch_id
-                        WHERE qba.quiz_id = q.id AND bt.trainer_user_id = $1 AND (bt.status = 'ACTIVE' OR bt.status IS NULL)
+                        WHERE qba.quiz_id = q.id
+                          AND bt.trainer_user_id = $1
+                          AND (bt.status = 'ACTIVE' OR bt.status IS NULL)
+                          AND UPPER(COALESCE(qba.status, 'ACTIVE')) = 'ACTIVE'
                     )
-                    OR ($3::uuid IS NOT NULL AND q.institution_id = $3)
+                    OR (q.batch_id IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM batch_trainers bt
+                        WHERE bt.batch_id = q.batch_id
+                          AND bt.trainer_user_id = $1
+                          AND (bt.status = 'ACTIVE' OR bt.status IS NULL)
+                    ))
                 )
                 AND ($2::uuid IS NULL OR EXISTS (
                     SELECT 1 FROM quiz_batch_assignments qba WHERE qba.quiz_id = q.id AND qba.batch_id = $2
                 ) OR q.batch_id = $2)
                 ORDER BY q.created_at DESC
                 """,
-                t_uuid, b_uuid, inst_uuid
+                t_uuid, b_uuid, inst_uuid, is_admin_or_super, is_super
             )
 
             quiz_ids = [r["id"] for r in rows]
@@ -2625,6 +2652,7 @@ class QuizRepository:
         batch_id: uuid.UUID | None = None,
         trainer_user_id: uuid.UUID | None = None,
         enforce_trainer_scope: bool = False,
+        institution_scope_id: uuid.UUID | None = None,
     ) -> list[Any]:
         """Selects exactly one canonical attempt per (quiz_id, batch_id, student_user_id).
 
@@ -2638,15 +2666,11 @@ class QuizRepository:
         """
         scope_clause = ""
         if enforce_trainer_scope:
-            scope_clause = """
-              AND (
-                b.id IN (SELECT batch_id FROM batch_trainers WHERE trainer_user_id = $2 AND (status = 'ACTIVE' OR status IS NULL))
-                OR $2 = (SELECT creator_trainer_id FROM quizzes WHERE id = $1)
-                OR $2 IN (SELECT id FROM users WHERE role IN ('ADMIN', 'SUPER_ADMIN'))
-              )
-            """
+            # Note: caller (get_trainer_quiz_results) already enforces authorize_trainer_quiz_access.
+            # Here we also enforce batch-level isolation for non-creator trainers on multi-batch quizzes,
+            # and institution isolation on global quizzes (q.institution_id IS NULL).
             return await conn.fetch(
-                f"""
+                """
                 WITH ranked_export_attempts AS (
                     SELECT qa.id, qa.student_user_id, u.name AS student_name, u.email AS student_email,
                            sp.roll_number, b.id AS batch_id, b.name AS batch_name,
@@ -2676,7 +2700,16 @@ class QuizRepository:
                       AND COALESCE(LOWER(qa.status), '') <> 'superseded'
                       AND COALESCE(UPPER(qa.candidate_status), '') <> 'SUPERSEDED_DUPLICATE'
                       AND COALESCE(UPPER(qa.submission_reason), '') <> 'RECONCILED_DUPLICATE_ACTIVE'
-                      {scope_clause}
+                      AND (
+                        b.id IN (SELECT batch_id FROM batch_trainers WHERE trainer_user_id = $2 AND (status = 'ACTIVE' OR status IS NULL))
+                        OR $2 = (SELECT creator_trainer_id FROM quizzes WHERE id = $1)
+                        OR $2 IN (SELECT id FROM users WHERE role IN ('ADMIN', 'SUPER_ADMIN'))
+                      )
+                      AND (
+                        (SELECT institution_id FROM quizzes WHERE id = $1) IS NOT NULL
+                        OR $2::uuid IN (SELECT id FROM users WHERE role = 'SUPER_ADMIN')
+                        OR u.institution_id = (SELECT institution_id FROM users WHERE id = $2)
+                      )
                       AND ($3::uuid IS NULL OR COALESCE(qa.batch_id, sp.batch_id) = $3)
                 )
                 SELECT *
@@ -2721,6 +2754,11 @@ class QuizRepository:
                   AND COALESCE(UPPER(qa.candidate_status), '') <> 'SUPERSEDED_DUPLICATE'
                   AND COALESCE(UPPER(qa.submission_reason), '') <> 'RECONCILED_DUPLICATE_ACTIVE'
                   AND ($2::uuid IS NULL OR COALESCE(qa.batch_id, sp.batch_id) = $2)
+                  AND (
+                    $3::uuid IS NULL
+                    OR (SELECT institution_id FROM quizzes WHERE id = $1) IS NOT NULL
+                    OR u.institution_id = $3
+                  )
             )
             SELECT *
             FROM ranked_export_attempts
@@ -2729,7 +2767,59 @@ class QuizRepository:
             """,
             q_uuid,
             batch_id,
+            institution_scope_id,
         )
+
+    @classmethod
+    async def authorize_trainer_quiz_access(
+        cls, conn: Any, ctx: ScopeContext, q_uuid: uuid.UUID
+    ) -> Any:
+        """Verifies that a trainer/admin/super-admin is authorized to view quiz results or reports.
+
+        Preserves strict least-privilege trainer scoping: only the creator, a trainer assigned via
+        `batch_trainers` to one of the quiz's batches, same-institution ADMIN, or SUPER_ADMIN is allowed.
+        """
+        quiz = await conn.fetchrow(
+            "SELECT id, title, quiz_code, max_score, creator_trainer_id, batch_id, institution_id FROM quizzes WHERE id = $1 AND deleted_at IS NULL",
+            q_uuid,
+        )
+        if not quiz:
+            raise NotFound("Quiz not found")
+
+        if ctx.role == Role.SUPER_ADMIN:
+            return quiz
+
+        inst_uuid = _safe_uuid(ctx.college_id)
+        if ctx.role == Role.ADMIN:
+            if quiz["institution_id"] is not None and quiz["institution_id"] != inst_uuid:
+                raise ScopeForbidden("You are not authorized to access assessments from another institution.")
+            return quiz
+
+        t_uuid = _safe_uuid(ctx.user_id)
+        if str(quiz["creator_trainer_id"]) == str(ctx.user_id):
+            return quiz
+
+        is_assigned = await conn.fetchval(
+            """
+            SELECT 1 FROM batch_trainers bt
+            WHERE bt.trainer_user_id = $2
+              AND (bt.status = 'ACTIVE' OR bt.status IS NULL)
+              AND (
+                  bt.batch_id = $3
+                  OR bt.batch_id IN (
+                      SELECT qba.batch_id FROM quiz_batch_assignments qba
+                      WHERE qba.quiz_id = $1 AND UPPER(COALESCE(qba.status, 'ACTIVE')) = 'ACTIVE'
+                  )
+              )
+            LIMIT 1
+            """,
+            q_uuid,
+            t_uuid,
+            quiz["batch_id"],
+        )
+        if not is_assigned:
+            raise ScopeForbidden("You are not authorized to view or manage results for this assessment.")
+        return quiz
 
     @classmethod
     async def get_trainer_quiz_results(
@@ -2746,16 +2836,15 @@ class QuizRepository:
             raise NotFound("Quiz not found")
 
         async with get_pg_connection() as conn:
-            quiz = await conn.fetchrow("SELECT id, title, quiz_code, max_score FROM quizzes WHERE id = $1", q_uuid)
-            if not quiz:
-                raise NotFound("Quiz not found")
+            quiz = await cls.authorize_trainer_quiz_access(conn, ctx, q_uuid)
 
             attempts = await cls.fetch_canonical_export_attempts(
                 conn,
                 q_uuid,
                 batch_id=b_uuid,
                 trainer_user_id=t_uuid,
-                enforce_trainer_scope=True,
+                enforce_trainer_scope=(ctx.role == Role.TRAINER),
+                institution_scope_id=(_safe_uuid(ctx.college_id) if ctx.role != Role.SUPER_ADMIN else None),
             )
 
             # Retrieve persisted camera snapshots strictly for selected attempt IDs
@@ -2829,6 +2918,369 @@ class QuizRepository:
                 "submissionReason": a["submission_reason"],
                 "isRecovered": bool(a["is_recovered"]),
                 "snapshots": stu_snaps,
+            })
+
+        return {
+            "quizId": str(quiz["id"]),
+            "title": quiz["title"],
+            "quizCode": quiz["quiz_code"],
+            "totalSubmissions": len(results),
+            "results": results,
+        }
+
+    @classmethod
+    async def list_scoped_conducted_quizzes(
+        cls,
+        ctx: ScopeContext,
+        *,
+        batch_id: str | None = None,
+        institution_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Lists quizzes and attempt/report counts scoped to HOD, Admin, or Super Admin."""
+        if ctx.role not in (Role.SUPER_ADMIN, Role.ADMIN, Role.HOD, Role.TRAINER):
+            raise ScopeForbidden("Not authorized to view conducted quizzes.")
+
+        if ctx.role == Role.TRAINER:
+            return await cls.list_trainer_quizzes(ctx, batch_id=batch_id)
+
+        b_uuid = _safe_uuid(batch_id) if batch_id and str(batch_id).lower() != "all" else None
+        inst_uuid = _safe_uuid(ctx.college_id)
+        filter_inst_uuid = _safe_uuid(institution_id) if institution_id and str(institution_id).lower() != "all" else None
+
+        dept_uuids: list[uuid.UUID] = []
+        if ctx.role == Role.HOD:
+            raw_depts = list(ctx.department_ids or ())
+            if ctx.department_id and ctx.department_id not in raw_depts:
+                raw_depts.append(ctx.department_id)
+            dept_uuids = [d for d in (_safe_uuid(x) for x in raw_depts) if d is not None]
+            if not inst_uuid or not dept_uuids:
+                return []
+        elif ctx.role == Role.ADMIN and not inst_uuid:
+            return []
+
+        async with get_pg_connection() as conn:
+            if ctx.role == Role.HOD:
+                rows = await conn.fetch(
+                    """
+                    SELECT q.id, q.title, q.kind, q.duration_minutes, q.max_score,
+                           q.opens_at, q.closes_at, q.status, q.quiz_code, q.created_at,
+                           q.manually_ended, q.ended_at, q.institution_id,
+                           i.name AS institution_name,
+                           creator.name AS creator_name,
+                           CASE WHEN jsonb_typeof(q.questions) = 'array' THEN jsonb_array_length(q.questions) ELSE 0 END AS question_count,
+                           (
+                               SELECT COUNT(*) FROM quiz_attempts qa
+                               JOIN users u ON u.id = qa.student_user_id
+                               LEFT JOIN student_profiles sp ON sp.user_id = u.id
+                               LEFT JOIN batches b ON b.id = COALESCE(qa.batch_id, sp.batch_id)
+                               WHERE qa.quiz_id = q.id
+                                 AND u.institution_id = $1
+                                 AND (b.department_id = ANY($2::uuid[]) OR sp.department_id = ANY($2::uuid[]))
+                                 AND ($3::uuid IS NULL OR COALESCE(qa.batch_id, sp.batch_id) = $3)
+                           ) AS total_attempts,
+                           (
+                               SELECT COUNT(*) FROM quiz_attempts qa
+                               JOIN users u ON u.id = qa.student_user_id
+                               LEFT JOIN student_profiles sp ON sp.user_id = u.id
+                               LEFT JOIN batches b ON b.id = COALESCE(qa.batch_id, sp.batch_id)
+                               WHERE qa.quiz_id = q.id AND qa.status = 'completed'
+                                 AND u.institution_id = $1
+                                 AND (b.department_id = ANY($2::uuid[]) OR sp.department_id = ANY($2::uuid[]))
+                                 AND ($3::uuid IS NULL OR COALESCE(qa.batch_id, sp.batch_id) = $3)
+                           ) AS submitted_attempts,
+                           (
+                               SELECT COUNT(*) FROM assessment_reports ar
+                               JOIN users u ON u.id = ar.student_user_id
+                               LEFT JOIN student_profiles sp ON sp.user_id = u.id
+                               LEFT JOIN batches b ON b.id = COALESCE(ar.batch_id, sp.batch_id)
+                               WHERE ar.quiz_id = q.id
+                                 AND u.institution_id = $1
+                                 AND (b.department_id = ANY($2::uuid[]) OR sp.department_id = ANY($2::uuid[]))
+                                 AND ($3::uuid IS NULL OR COALESCE(ar.batch_id, sp.batch_id) = $3)
+                           ) AS report_count,
+                           (
+                               SELECT COUNT(*) FROM assessment_reports ar
+                               JOIN users u ON u.id = ar.student_user_id
+                               LEFT JOIN student_profiles sp ON sp.user_id = u.id
+                               LEFT JOIN batches b ON b.id = COALESCE(ar.batch_id, sp.batch_id)
+                               WHERE ar.quiz_id = q.id AND ar.approval_status = 'APPROVED'
+                                 AND u.institution_id = $1
+                                 AND (b.department_id = ANY($2::uuid[]) OR sp.department_id = ANY($2::uuid[]))
+                                 AND ($3::uuid IS NULL OR COALESCE(ar.batch_id, sp.batch_id) = $3)
+                           ) AS approved_report_count
+                    FROM quizzes q
+                    LEFT JOIN institutions i ON i.id = q.institution_id
+                    LEFT JOIN users creator ON creator.id = q.creator_trainer_id
+                    WHERE q.deleted_at IS NULL
+                      AND (
+                        EXISTS (
+                            SELECT 1 FROM quiz_batch_assignments qba
+                            JOIN batches b ON b.id = qba.batch_id
+                            WHERE qba.quiz_id = q.id
+                              AND b.institution_id = $1
+                              AND (b.department_id = ANY($2::uuid[]) OR b.department_id IS NULL)
+                              AND UPPER(COALESCE(qba.status, 'ACTIVE')) = 'ACTIVE'
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM quiz_attempts qa
+                            JOIN users u ON u.id = qa.student_user_id
+                            LEFT JOIN student_profiles sp ON sp.user_id = u.id
+                            LEFT JOIN batches b ON b.id = COALESCE(qa.batch_id, sp.batch_id)
+                            WHERE qa.quiz_id = q.id
+                              AND u.institution_id = $1
+                              AND (b.department_id = ANY($2::uuid[]) OR sp.department_id = ANY($2::uuid[]))
+                        )
+                      )
+                      AND ($3::uuid IS NULL OR EXISTS (
+                          SELECT 1 FROM quiz_batch_assignments qba WHERE qba.quiz_id = q.id AND qba.batch_id = $3
+                      ))
+                    ORDER BY q.created_at DESC NULLS LAST
+                    """,
+                    inst_uuid,
+                    dept_uuids,
+                    b_uuid,
+                )
+            else:
+                effective_inst = inst_uuid if ctx.role == Role.ADMIN else filter_inst_uuid
+                is_admin_scoped = ctx.role == Role.ADMIN
+                rows = await conn.fetch(
+                    """
+                    SELECT q.id, q.title, q.kind, q.duration_minutes, q.max_score,
+                           q.opens_at, q.closes_at, q.status, q.quiz_code, q.created_at,
+                           q.manually_ended, q.ended_at, q.institution_id,
+                           i.name AS institution_name,
+                           creator.name AS creator_name,
+                           CASE WHEN jsonb_typeof(q.questions) = 'array' THEN jsonb_array_length(q.questions) ELSE 0 END AS question_count,
+                           (
+                               SELECT COUNT(*) FROM quiz_attempts qa
+                               JOIN users u ON u.id = qa.student_user_id
+                               WHERE qa.quiz_id = q.id
+                                 AND ($1::uuid IS NULL OR u.institution_id = $1)
+                                 AND ($2::uuid IS NULL OR qa.batch_id = $2)
+                           ) AS total_attempts,
+                           (
+                               SELECT COUNT(*) FROM quiz_attempts qa
+                               JOIN users u ON u.id = qa.student_user_id
+                               WHERE qa.quiz_id = q.id AND qa.status = 'completed'
+                                 AND ($1::uuid IS NULL OR u.institution_id = $1)
+                                 AND ($2::uuid IS NULL OR qa.batch_id = $2)
+                           ) AS submitted_attempts,
+                           (
+                               SELECT COUNT(*) FROM assessment_reports ar
+                               JOIN users u ON u.id = ar.student_user_id
+                               WHERE ar.quiz_id = q.id
+                                 AND ($1::uuid IS NULL OR u.institution_id = $1)
+                                 AND ($2::uuid IS NULL OR ar.batch_id = $2)
+                           ) AS report_count,
+                           (
+                               SELECT COUNT(*) FROM assessment_reports ar
+                               JOIN users u ON u.id = ar.student_user_id
+                               WHERE ar.quiz_id = q.id AND ar.approval_status = 'APPROVED'
+                                 AND ($1::uuid IS NULL OR u.institution_id = $1)
+                                 AND ($2::uuid IS NULL OR ar.batch_id = $2)
+                           ) AS approved_report_count
+                    FROM quizzes q
+                    LEFT JOIN institutions i ON i.id = q.institution_id
+                    LEFT JOIN users creator ON creator.id = q.creator_trainer_id
+                    WHERE q.deleted_at IS NULL
+                      AND (
+                        NOT $3::boolean
+                        OR q.institution_id = $1
+                        OR (q.institution_id IS NULL AND EXISTS (
+                            SELECT 1 FROM quiz_attempts qa
+                            JOIN users u ON u.id = qa.student_user_id
+                            WHERE qa.quiz_id = q.id AND u.institution_id = $1
+                        ))
+                        OR EXISTS (
+                            SELECT 1 FROM quiz_batch_assignments qba
+                            JOIN batches b ON b.id = qba.batch_id
+                            WHERE qba.quiz_id = q.id AND b.institution_id = $1
+                        )
+                      )
+                      AND ($3::boolean OR $1::uuid IS NULL OR q.institution_id = $1)
+                      AND ($2::uuid IS NULL OR EXISTS (
+                          SELECT 1 FROM quiz_batch_assignments qba WHERE qba.quiz_id = q.id AND qba.batch_id = $2
+                      ))
+                    ORDER BY q.created_at DESC NULLS LAST
+                    """,
+                    effective_inst,
+                    b_uuid,
+                    is_admin_scoped,
+                )
+
+            quiz_ids = [r["id"] for r in rows]
+            assignments_by_quiz: dict[uuid.UUID, list[dict[str, Any]]] = {qid: [] for qid in quiz_ids}
+            if quiz_ids:
+                assign_rows = await conn.fetch(
+                    """
+                    SELECT qba.quiz_id, qba.batch_id, b.name AS batch_name, b.code AS batch_code,
+                           b.department_id, b.institution_id
+                    FROM quiz_batch_assignments qba
+                    JOIN batches b ON b.id = qba.batch_id
+                    WHERE qba.quiz_id = ANY($1::uuid[]) AND UPPER(COALESCE(qba.status, 'ACTIVE')) = 'ACTIVE'
+                    ORDER BY b.name ASC
+                    """,
+                    quiz_ids,
+                )
+                for a in assign_rows:
+                    if ctx.role == Role.HOD and (
+                        a["institution_id"] != inst_uuid
+                        or (a["department_id"] is not None and a["department_id"] not in dept_uuids)
+                    ):
+                        continue
+                    if ctx.role == Role.ADMIN and a["institution_id"] != inst_uuid:
+                        continue
+                    assignments_by_quiz[a["quiz_id"]].append({
+                        "batchId": str(a["batch_id"]),
+                        "batchName": a["batch_name"],
+                        "batchCode": a["batch_code"],
+                    })
+
+        now_utc = datetime.now(timezone.utc)
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            lifecycle_status, pub_status = compute_quiz_lifecycle(
+                r["status"], r["opens_at"], r["closes_at"], bool(r["manually_ended"]), now_utc
+            )
+            items.append({
+                "id": str(r["id"]),
+                "title": r["title"],
+                "quizCode": r["quiz_code"],
+                "kind": r["kind"] or "quiz",
+                "durationMinutes": r["duration_minutes"],
+                "maxScore": r["max_score"],
+                "questions": int(r["question_count"] or 0),
+                "opensAt": r["opens_at"].isoformat() if r["opens_at"] else None,
+                "closesAt": r["closes_at"].isoformat() if r["closes_at"] else None,
+                "status": r["status"],
+                "lifecycleStatus": lifecycle_status,
+                "publicationStatus": pub_status,
+                "manuallyEnded": bool(r["manually_ended"]),
+                "endedAt": r["ended_at"].isoformat() if r["ended_at"] else None,
+                "createdAt": r["created_at"].isoformat() if r["created_at"] else None,
+                "creatorName": r["creator_name"] or "Platform",
+                "institutionId": str(r["institution_id"]) if r["institution_id"] else None,
+                "institutionName": r["institution_name"] or "Global / Platform",
+                "totalAttempts": int(r["total_attempts"] or 0),
+                "submittedAttempts": int(r["submitted_attempts"] or 0),
+                "reportCount": int(r["report_count"] or 0),
+                "approvedReportCount": int(r["approved_report_count"] or 0),
+                "assignedBatches": assignments_by_quiz.get(r["id"], []),
+            })
+        return items
+
+    @classmethod
+    async def get_scoped_quiz_results(
+        cls,
+        ctx: ScopeContext,
+        quiz_id: str,
+        batch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Returns canonical quiz results for HOD (department-scoped), Admin (institution-scoped), or Super Admin."""
+        if ctx.role in (Role.SUPER_ADMIN, Role.ADMIN, Role.TRAINER):
+            return await cls.get_trainer_quiz_results(ctx, quiz_id, batch_id=batch_id, include_snapshots_data=False)
+
+        if ctx.role != Role.HOD:
+            raise ScopeForbidden("Not authorized to view quiz results.")
+
+        q_uuid = _safe_uuid(quiz_id)
+        b_uuid = _safe_uuid(batch_id) if batch_id and str(batch_id).lower() != "all" else None
+        inst_uuid = _safe_uuid(ctx.college_id)
+        raw_depts = list(ctx.department_ids or ())
+        if ctx.department_id and ctx.department_id not in raw_depts:
+            raw_depts.append(ctx.department_id)
+        dept_uuids = [d for d in (_safe_uuid(x) for x in raw_depts) if d is not None]
+        if not q_uuid:
+            raise NotFound("Quiz not found")
+        if not inst_uuid or not dept_uuids:
+            raise ScopeForbidden("HOD scope is missing institution or department assignment.")
+
+        async with get_pg_connection() as conn:
+            quiz = await conn.fetchrow(
+                "SELECT id, title, quiz_code, max_score FROM quizzes WHERE id = $1 AND deleted_at IS NULL",
+                q_uuid,
+            )
+            if not quiz:
+                raise NotFound("Quiz not found")
+
+            has_scope = await conn.fetchval(
+                """
+                SELECT 1
+                FROM quizzes q
+                WHERE q.id = $1
+                  AND (
+                    EXISTS (
+                        SELECT 1 FROM quiz_batch_assignments qba
+                        JOIN batches b ON b.id = qba.batch_id
+                        WHERE qba.quiz_id = q.id AND b.institution_id = $2
+                          AND (b.department_id = ANY($3::uuid[]) OR b.department_id IS NULL)
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM quiz_attempts qa
+                        JOIN users u ON u.id = qa.student_user_id
+                        LEFT JOIN student_profiles sp ON sp.user_id = u.id
+                        LEFT JOIN batches b ON b.id = COALESCE(qa.batch_id, sp.batch_id)
+                        WHERE qa.quiz_id = q.id AND u.institution_id = $2
+                          AND (b.department_id = ANY($3::uuid[]) OR sp.department_id = ANY($3::uuid[]))
+                    )
+                  )
+                LIMIT 1
+                """,
+                q_uuid,
+                inst_uuid,
+                dept_uuids,
+            )
+            if not has_scope:
+                raise ScopeForbidden("You are not authorized to view results for this assessment.")
+
+            attempts = await cls.fetch_canonical_export_attempts(
+                conn,
+                q_uuid,
+                batch_id=b_uuid,
+                enforce_trainer_scope=False,
+            )
+            # Filter attempts strictly to students in the HOD's institution and department(s)
+            stu_ids = list({a["student_user_id"] for a in attempts})
+            allowed_stu_ids: set[uuid.UUID] = set()
+            if stu_ids:
+                allowed_rows = await conn.fetch(
+                    """
+                    SELECT u.id
+                    FROM users u
+                    LEFT JOIN student_profiles sp ON sp.user_id = u.id
+                    LEFT JOIN batches b ON b.id = sp.batch_id
+                    WHERE u.id = ANY($1::uuid[])
+                      AND u.institution_id = $2
+                      AND (b.department_id = ANY($3::uuid[]) OR sp.department_id = ANY($3::uuid[]))
+                    """,
+                    stu_ids,
+                    inst_uuid,
+                    dept_uuids,
+                )
+                allowed_stu_ids = {r["id"] for r in allowed_rows}
+
+        results = []
+        for i, a in enumerate((x for x in attempts if x["student_user_id"] in allowed_stu_ids), start=1):
+            warning_cnt = int(a["warning_count"] or 0)
+            results.append({
+                "rank": i,
+                "attemptId": str(a["id"]),
+                "studentId": str(a["student_user_id"]),
+                "name": a["student_name"],
+                "email": a["student_email"],
+                "rollNumber": a["roll_number"] or "—",
+                "batchId": str(a["batch_id"]) if a["batch_id"] else None,
+                "batchName": a["batch_name"] or "—",
+                "score": int(a["score"] or 0),
+                "maxScore": int(a["possible"] or 100),
+                "percentage": float(a["percentage"]) if a["percentage"] is not None else 0.0,
+                "passed": a["passed"],
+                "warnings": warning_cnt,
+                "warningCount": warning_cnt,
+                "completedAt": a["completed_at"].isoformat() if a["completed_at"] else None,
+                "submittedAt": (a["completed_at"] or a["local_submitted_at"]).isoformat() if (a["completed_at"] or a["local_submitted_at"]) else None,
+                "status": a["status"] or "submitted",
+                "candidateStatus": a["candidate_status"] or ("SUBMITTED" if a["status"] == "completed" else "IN_PROGRESS"),
             })
 
         return {

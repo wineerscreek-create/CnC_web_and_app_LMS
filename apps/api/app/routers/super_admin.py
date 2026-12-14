@@ -4191,6 +4191,30 @@ async def super_admin_list_export_reports(
     return {"success": True, **response}
 
 
+@router.get("/conducted-quizzes")
+async def super_admin_list_conducted_quizzes(
+    institutionId: str | None = Query(None),
+    batchId: str | None = Query(None),
+    ctx: ScopeContext = SuperAdminCtx,
+) -> dict[str, Any]:
+    from app.repositories.assignment_quiz_repo import QuizRepository
+    items = await QuizRepository.list_scoped_conducted_quizzes(
+        ctx, batch_id=batchId, institution_id=institutionId
+    )
+    return {"success": True, "data": items, "items": items}
+
+
+@router.get("/conducted-quizzes/{quiz_id}/results")
+async def super_admin_conducted_quiz_results(
+    quiz_id: str,
+    batchId: str | None = Query(None),
+    ctx: ScopeContext = SuperAdminCtx,
+) -> dict[str, Any]:
+    from app.repositories.assignment_quiz_repo import QuizRepository
+    data = await QuizRepository.get_scoped_quiz_results(ctx, quiz_id, batch_id=batchId)
+    return {"success": True, "data": data}
+
+
 @router.get("/eedi/overview")
 async def super_admin_eedi_overview(
     institutionId: str | None = Query(None),

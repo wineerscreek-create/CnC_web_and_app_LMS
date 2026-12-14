@@ -1149,35 +1149,9 @@ class AssessmentReportRepository:
 
     @classmethod
     async def _authorize_trainer_quiz(cls, conn, ctx: ScopeContext, q_uuid: uuid.UUID) -> Any:
-        quiz = await conn.fetchrow(
-            "SELECT id, title, creator_trainer_id, batch_id FROM quizzes WHERE id = $1",
-            q_uuid,
-        )
-        if not quiz:
-            raise NotFound("Assessment not found.")
-        if ctx.role not in (Role.ADMIN, Role.SUPER_ADMIN) and str(quiz["creator_trainer_id"]) != str(ctx.user_id):
-            t_uuid = _safe_uuid(ctx.user_id)
-            is_assigned = await conn.fetchval(
-                """
-                SELECT 1 FROM batch_trainers bt
-                WHERE bt.trainer_user_id = $2
-                  AND (bt.status = 'ACTIVE' OR bt.status IS NULL)
-                  AND (
-                      bt.batch_id = $3
-                      OR bt.batch_id IN (
-                          SELECT qba.batch_id FROM quiz_batch_assignments qba
-                          WHERE qba.quiz_id = $1 AND UPPER(COALESCE(qba.status, 'ACTIVE')) = 'ACTIVE'
-                      )
-                  )
-                LIMIT 1
-                """,
-                q_uuid,
-                t_uuid,
-                quiz["batch_id"],
-            )
-            if not is_assigned:
-                raise ScopeForbidden("You are not authorized to manage reports for this assessment.")
-        return quiz
+        from app.repositories.assignment_quiz_repo import QuizRepository
+
+        return await QuizRepository.authorize_trainer_quiz_access(conn, ctx, q_uuid)
 
     @classmethod
     async def list_trainer_assessment_reports(

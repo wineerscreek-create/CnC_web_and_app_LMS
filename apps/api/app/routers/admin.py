@@ -2682,6 +2682,27 @@ async def list_reports(
     return {"success": True, **response}
 
 
+@router.get("/conducted-quizzes")
+async def admin_list_conducted_quizzes(
+    batchId: str | None = Query(None),
+    ctx: ScopeContext = AdminCtx,
+) -> dict[str, Any]:
+    from app.repositories.assignment_quiz_repo import QuizRepository
+    items = await QuizRepository.list_scoped_conducted_quizzes(ctx, batch_id=batchId)
+    return {"success": True, "data": items, "items": items}
+
+
+@router.get("/conducted-quizzes/{quiz_id}/results")
+async def admin_conducted_quiz_results(
+    quiz_id: str,
+    batchId: str | None = Query(None),
+    ctx: ScopeContext = AdminCtx,
+) -> dict[str, Any]:
+    from app.repositories.assignment_quiz_repo import QuizRepository
+    data = await QuizRepository.get_scoped_quiz_results(ctx, quiz_id, batch_id=batchId)
+    return {"success": True, "data": data}
+
+
 @router.get("/ai-usage")
 async def ai_usage(hours: int = Query(24, ge=1, le=720), ctx: ScopeContext = AdminCtx) -> dict[str, Any]:
     since = _now() - timedelta(hours=hours)

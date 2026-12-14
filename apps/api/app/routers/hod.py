@@ -1075,6 +1075,27 @@ async def defaulters(
 
 
 # --------------------------------------------------------------------------- FR-07 assessments
+@router.get("/conducted-quizzes")
+async def hod_list_conducted_quizzes(
+    batchId: str | None = Query(None),
+    ctx: ScopeContext = HodCtx,
+) -> dict[str, Any]:
+    from app.repositories.assignment_quiz_repo import QuizRepository
+    items = await QuizRepository.list_scoped_conducted_quizzes(ctx, batch_id=batchId)
+    return {"success": True, "data": items, "items": items}
+
+
+@router.get("/conducted-quizzes/{quiz_id}/results")
+async def hod_conducted_quiz_results(
+    quiz_id: str,
+    batchId: str | None = Query(None),
+    ctx: ScopeContext = HodCtx,
+) -> dict[str, Any]:
+    from app.repositories.assignment_quiz_repo import QuizRepository
+    data = await QuizRepository.get_scoped_quiz_results(ctx, quiz_id, batch_id=batchId)
+    return {"success": True, "data": data}
+
+
 @router.get("/assessments")
 async def assessments(
     trainingModuleId: str | None = Query(None),
@@ -1109,6 +1130,7 @@ async def assessments(
                     "proficiencyDistribution": [],
                     "rubricCriteria": ["Communication", "Technical Agility", "Problem Solving", "Collaboration"],
                     "rubricAverages": [],
+                    "conductedQuizzes": [],
                 },
                 "meta": {"filters": {"modules": [], "batches": []}},
             }
@@ -1176,6 +1198,9 @@ async def assessments(
             total = len(eval_rows)
             total_pages = max(1, (total + pageSize - 1) // pageSize)
 
+            from app.repositories.assignment_quiz_repo import QuizRepository
+            conducted_quizzes = await QuizRepository.list_scoped_conducted_quizzes(ctx, batch_id=batchId)
+
             return {
                 "success": True,
                 "items": items,
@@ -1197,6 +1222,7 @@ async def assessments(
                     "rubricBreakdown": [],
                     "rubricCriteria": ["Communication", "Technical Agility", "Problem Solving", "Collaboration"],
                     "rubricAverages": [],
+                    "conductedQuizzes": conducted_quizzes,
                 },
                 "meta": {
                     "filters": {
