@@ -411,15 +411,12 @@ async def test_tenant_isolation_and_retake_attempt_snapshots():
     trainer_b_token = await get_token(str(trainer_b_id), "TRAINER", str(inst_b_id))
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        # Trainer B from Inst B attempts to export Quiz from Inst A -> Returns 0 results due to batch/trainer scope
+        # Trainer B from Inst B attempts to export Quiz from Inst A -> Denied with 403 Forbidden
         b_res = await client.get(
             f"/api/v1/trainer/assessments/{quiz_id}/export-excel",
             headers={"Authorization": f"Bearer {trainer_b_token}"}
         )
-        assert b_res.status_code == 200
-        b_wb = load_workbook(io.BytesIO(b_res.content))
-        # Results sheet should have 0 students for Trainer B
-        assert b_wb["Results"].max_row == 1
+        assert b_res.status_code == 403
 
         # Trainer A exports Quiz
         a_res = await client.get(
