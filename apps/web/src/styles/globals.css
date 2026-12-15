@@ -555,6 +555,131 @@ html {
   animation: marqueeReverse 35s linear infinite;
 }
 
+/* SkillSharp Animated Logo Motion System */
+@keyframes ssIconEntrance {
+  0% {
+    opacity: 0;
+    transform: scale(0.65) translateY(16px) rotate(-6deg);
+    filter: blur(6px);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.04) translateY(-2px) rotate(1deg);
+    filter: blur(0px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0) rotate(0deg);
+    filter: blur(0px);
+  }
+}
+
+@keyframes ssIconFloat {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+@keyframes ssStarTwinkle {
+  0%, 100% {
+    transform: scale(1) rotate(0deg);
+  }
+  50% {
+    transform: scale(1.16) rotate(8deg);
+  }
+}
+
+@keyframes ssLetterSpring {
+  0% {
+    opacity: 0;
+    transform: translateY(22px) scale(0.88);
+    filter: blur(5px);
+  }
+  65% {
+    opacity: 1;
+    transform: translateY(-3px) scale(1.02);
+    filter: blur(0px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    filter: blur(0px);
+  }
+}
+
+@keyframes ssTargetSnap {
+  0% {
+    opacity: 0;
+    transform: scale(0.2) rotate(-25deg);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.15) rotate(4deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+@keyframes ssArrowStrike {
+  0% {
+    opacity: 0;
+    transform: translate(14px, -14px);
+  }
+  100% {
+    opacity: 1;
+    transform: translate(0, 0);
+  }
+}
+
+@keyframes ssTargetRipple {
+  0% {
+    opacity: 0.85;
+    transform: scale(0.6);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.65);
+  }
+}
+
+.ss-icon-entrance {
+  opacity: 0;
+  animation: ssIconEntrance 0.85s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.ss-icon-float {
+  animation: ssIconFloat 4.2s ease-in-out 1.2s infinite;
+}
+
+.ss-star-twinkle {
+  animation: ssStarTwinkle 3.2s ease-in-out 1s infinite;
+}
+
+.ss-letter-spring {
+  opacity: 0;
+  animation: ssLetterSpring 0.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.ss-target-snap {
+  opacity: 0;
+  animation: ssTargetSnap 0.55s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+}
+
+.ss-arrow-strike {
+  opacity: 0;
+  animation: ssArrowStrike 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.ss-target-ripple {
+  opacity: 0;
+  animation: ssTargetRipple 0.85s ease-out forwards;
+}
+
 /* Respect user's motion preferences */
 @media (prefers-reduced-motion: reduce) {
   *,
@@ -565,5 +690,13 @@ html {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
     transform: none !important;
+  }
+
+  .ss-icon-entrance,
+  .ss-letter-spring,
+  .ss-target-snap,
+  .ss-arrow-strike {
+    opacity: 1 !important;
+    filter: none !important;
   }
 }

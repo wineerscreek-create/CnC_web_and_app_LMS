@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
 import * as React from 'react';
 import { Sidebar } from './sidebar';
 import { SkillSharpLogo } from '@/components/ui/SkillSharpLogo';
@@ -8,7 +8,7 @@ vi.mock('next/navigation', () => ({
   usePathname: () => '/trainer/dashboard',
 }));
 
-describe('Global Logo Navigation & Fallback', () => {
+describe('Global Logo Navigation & Rendering', () => {
   const roles = ['STUDENT', 'TRAINER', 'ADMIN', 'SUPER_ADMIN'] as const;
 
   roles.forEach((role) => {
@@ -31,16 +31,9 @@ describe('Global Logo Navigation & Fallback', () => {
     });
   });
 
-  it('SkillSharpLogo falls back to secondary asset and monogram when image fails', () => {
+  it('SkillSharpLogo renders SVG brand emblem instead of legacy PNG', () => {
     const { container } = render(<SkillSharpLogo variant="loading" priority />);
-    const img = container.querySelector('img');
-    expect(img?.getAttribute('src')).toBe('/images/skillsharp-logo-tight.png');
-
-    if (img) {
-      fireEvent.error(img);
-      expect(img.getAttribute('src')).toBe('/images/winnerscreek.png');
-      fireEvent.error(img);
-    }
-    expect(screen.getByText('WC · LMS')).toBeDefined();
+    expect(container.querySelector('svg')).not.toBeNull();
+    expect(container.querySelector('img')).toBeNull();
   });
 });

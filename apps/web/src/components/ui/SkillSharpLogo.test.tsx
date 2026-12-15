@@ -25,34 +25,27 @@ describe('SkillSharpLogo Component', () => {
   ];
 
   variants.forEach((variant) => {
-    it(`renders correctly for variant: ${variant}`, () => {
+    it(`renders new SkillSharp SVG logo for variant: ${variant}`, () => {
       const { container } = render(<SkillSharpLogo variant={variant} />);
-      const img = screen.getByRole('img');
-      expect(img).toBeDefined();
-
-      const imageEl = container.querySelector('img');
-      expect(imageEl).not.toBeNull();
-      expect(imageEl?.getAttribute('src')).toBe('/images/skillsharp-logo-tight.png');
-      expect(imageEl?.getAttribute('alt')).toContain('Winners Creek');
+      const logo = screen.getByRole('img', { name: /Skill Sharp/i });
+      expect(logo).toBeDefined();
+      expect(container.querySelector('svg')).not.toBeNull();
+      expect(container.querySelector('img')).toBeNull();
     });
   });
 
   it('CNCLogo and WinnersCreekLogo aliases resolve to SkillSharpLogo', () => {
     const { container: cncContainer } = render(<CNCLogo variant="header" />);
-    expect(cncContainer.querySelector('img')?.getAttribute('src')).toBe('/images/skillsharp-logo-tight.png');
+    expect(cncContainer.querySelector('svg')).not.toBeNull();
 
     const { container: wcContainer } = render(<WinnersCreekLogo variant="footer" />);
-    expect(wcContainer.querySelector('img')?.getAttribute('src')).toBe('/images/skillsharp-logo-tight.png');
+    expect(wcContainer.querySelector('svg')).not.toBeNull();
   });
 
-  it('supports custom className and priority loading', () => {
+  it('supports custom className', () => {
     const { container } = render(
-      <SkillSharpLogo variant="auth" className="custom-test-logo" priority />
+      <SkillSharpLogo variant="auth" className="custom-test-logo" />
     );
-    const wrapper = container.querySelector('.custom-test-logo');
-    expect(wrapper).not.toBeNull();
-
-    const img = container.querySelector('img');
-    expect(img?.getAttribute('loading')).toBe('eager');
+    expect(container.querySelector('.custom-test-logo')).not.toBeNull();
   });
 });

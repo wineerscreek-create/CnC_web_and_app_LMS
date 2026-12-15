@@ -1,6 +1,7 @@
 'use client';
 
 import * as React from 'react';
+import { SkillSharpAnimatedLogo } from '@/components/brand/SkillSharpAnimatedLogo';
 import { cn } from '@/lib/cn';
 
 export type LogoVariant =
@@ -25,57 +26,71 @@ export interface SkillSharpLogoProps {
   alt?: string;
 }
 
-const PRIMARY_LOGO_SRC = '/images/skillsharp-logo-tight.png';
-const FALLBACK_LOGO_SRC = '/images/winnerscreek.png';
-
-const variantStyles: Record<LogoVariant, { wrapper: string; img: string }> = {
+const variantConfig: Record<
+  LogoVariant,
+  { wrapper: string; size: 'intro' | 'hero' | 'navbar'; animated: boolean; emblemOnly?: boolean; theme?: 'light' | 'dark' }
+> = {
   intro: {
-    wrapper: 'h-28 sm:h-36 md:h-44 lg:h-52 max-w-[340px] sm:max-w-[440px]',
-    img: 'h-full w-auto max-h-[208px] object-contain drop-shadow-[0_12px_28px_rgba(59,130,246,0.35)]',
+    wrapper: 'max-w-[340px] sm:max-w-[440px]',
+    size: 'intro',
+    animated: true,
   },
   loading: {
-    wrapper: 'h-20 sm:h-24 md:h-28 max-w-[260px]',
-    img: 'h-full w-auto max-h-[112px] object-contain drop-shadow-md',
+    wrapper: 'max-w-[260px]',
+    size: 'hero',
+    animated: true,
   },
   header: {
-    wrapper: 'h-12 sm:h-14 max-w-[200px]',
-    img: 'h-full w-auto max-h-14 object-contain drop-shadow-xs',
+    wrapper: 'h-12 sm:h-14 flex items-center',
+    size: 'navbar',
+    animated: true,
   },
   navbar: {
-    wrapper: 'h-12 sm:h-14 max-w-[200px]',
-    img: 'h-full w-auto max-h-14 object-contain drop-shadow-xs',
+    wrapper: 'h-12 sm:h-14 flex items-center',
+    size: 'navbar',
+    animated: true,
   },
   sidebar: {
-    wrapper: 'h-11 sm:h-12 max-w-[180px]',
-    img: 'h-full w-auto max-h-12 object-contain drop-shadow-xs',
+    wrapper: 'h-11 sm:h-12 flex items-center',
+    size: 'navbar',
+    animated: false,
   },
   compact: {
-    wrapper: 'h-10 w-12 sm:h-11 sm:w-14 shrink-0',
-    img: 'h-full w-auto max-h-11 object-contain',
+    wrapper: 'h-10 w-12 sm:h-11 sm:w-14 flex items-center justify-center shrink-0',
+    size: 'navbar',
+    animated: false,
+    emblemOnly: true,
   },
   mobile: {
-    wrapper: 'h-10 sm:h-11 max-w-[140px] shrink-0',
-    img: 'h-full w-auto max-h-11 object-contain',
+    wrapper: 'h-10 sm:h-11 flex items-center shrink-0',
+    size: 'navbar',
+    animated: false,
   },
   auth: {
-    wrapper: 'h-16 sm:h-20 md:h-24 max-w-[260px]',
-    img: 'h-full w-auto max-h-24 object-contain drop-shadow-md',
+    wrapper: 'flex items-center justify-center py-1',
+    size: 'hero',
+    animated: true,
   },
   footer: {
-    wrapper: 'h-12 sm:h-14 max-w-[180px]',
-    img: 'h-full w-auto max-h-14 object-contain brightness-95 hover:brightness-105 transition-all',
+    wrapper: 'h-12 sm:h-14 flex items-center',
+    size: 'navbar',
+    animated: false,
+    theme: 'dark',
   },
   invoice: {
-    wrapper: 'h-10 max-w-[160px]',
-    img: 'h-full w-auto max-h-10 object-contain',
+    wrapper: 'h-10 flex items-center',
+    size: 'navbar',
+    animated: false,
   },
   dashboard: {
-    wrapper: 'h-12 sm:h-14 max-w-[210px]',
-    img: 'h-full w-auto max-h-14 object-contain drop-shadow-xs',
+    wrapper: 'h-12 sm:h-14 flex items-center',
+    size: 'navbar',
+    animated: false,
   },
   full: {
-    wrapper: 'h-12 sm:h-14 md:h-16 max-w-[220px]',
-    img: 'h-full w-auto max-h-16 object-contain drop-shadow-xs',
+    wrapper: 'h-12 sm:h-14 md:h-16 flex items-center',
+    size: 'navbar',
+    animated: true,
   },
 };
 
@@ -83,49 +98,23 @@ export function SkillSharpLogo({
   variant = 'full',
   className,
   imgClassName,
-  priority = false,
-  alt = 'Winners Creek — Campus to Corporate',
 }: SkillSharpLogoProps) {
-  const styles = variantStyles[variant] || variantStyles.full;
-  const [src, setSrc] = React.useState<string>(PRIMARY_LOGO_SRC);
-  const [failedAll, setFailedAll] = React.useState(false);
-
-  const handleError = () => {
-    if (src === PRIMARY_LOGO_SRC) {
-      setSrc(FALLBACK_LOGO_SRC);
-    } else {
-      setFailedAll(true);
-    }
-  };
+  const cfg = variantConfig[variant] || variantConfig.full;
 
   return (
-    <div
-      className={cn(
-        'inline-flex items-center justify-center select-none transition-transform duration-200 active:scale-95 shrink-0',
-        styles.wrapper,
-        className
-      )}
-      aria-label={alt}
-    >
-      {failedAll ? (
-        <span className="inline-flex items-center gap-1.5 rounded-lg bg-primary/10 px-2.5 py-1 text-xs font-extrabold tracking-tight text-primary border border-primary/20">
-          WC · LMS
-        </span>
-      ) : (
-        <img
-          src={src}
-          alt={alt}
-          loading={priority ? 'eager' : 'lazy'}
-          decoding="async"
-          onError={handleError}
-          className={cn('select-none transition-all duration-200', styles.img, imgClassName)}
-        />
-      )}
-      <span className="sr-only">{alt}</span>
+    <div className={cn('relative inline-flex items-center select-none', cfg.wrapper, className)}>
+      <SkillSharpAnimatedLogo
+        size={cfg.size}
+        animated={cfg.animated}
+        emblemOnly={cfg.emblemOnly}
+        theme={cfg.theme}
+        className={imgClassName}
+      />
     </div>
   );
 }
 
+// Re-export under legacy names so existing imports continue working without breaking anything
 export type CNCLogoProps = SkillSharpLogoProps;
 export type WinnersCreekLogoProps = SkillSharpLogoProps;
 export const CNCLogo = SkillSharpLogo;
