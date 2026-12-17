@@ -1217,8 +1217,7 @@ class QuizRepository:
         if not q_uuid:
             raise NotFound("Assessment not found")
 
-        from app.services.snapshot_storage import store_snapshot_image
-        stored_image = await store_snapshot_image(q_uuid, u_uuid, image_data)
+        from app.services.snapshot_storage import snapshot_quota_allows
 
         async with get_pg_connection() as conn:
             if not att_uuid:
@@ -1233,8 +1232,25 @@ class QuizRepository:
                 if att_row:
                     att_uuid = att_row["id"]
 
-            snap_id = uuid.uuid4()
             now_ts = timestamp or _now()
+            if att_uuid:
+                await conn.execute(
+                    "UPDATE quiz_attempts SET last_camera_frame_at = NOW(), camera_status = 'active' WHERE id = $1",
+                    att_uuid
+                )
+            # Only a few photos per attempt are kept (see app.services.snapshot_storage).
+            if not await snapshot_quota_allows(conn, q_uuid, u_uuid, att_uuid, event_type, now_ts):
+                return {
+                    "id": None,
+                    "saved": False,
+                    "quizId": str(q_uuid),
+                    "studentUserId": str(u_uuid),
+                    "attemptId": str(att_uuid) if att_uuid else None,
+                    "timestamp": now_ts.isoformat(),
+                    "eventType": event_type,
+                }
+
+            snap_id = uuid.uuid4()
             await conn.execute(
                 """
                 INSERT INTO quiz_camera_snapshots (
@@ -1243,16 +1259,12 @@ class QuizRepository:
                     $1, $2, $3, $4, $5, $6, $7, NOW()
                 )
                 """,
-                snap_id, q_uuid, u_uuid, att_uuid, now_ts, str(event_type)[:64], stored_image
+                snap_id, q_uuid, u_uuid, att_uuid, now_ts, str(event_type)[:64], image_data
             )
-            if att_uuid:
-                await conn.execute(
-                    "UPDATE quiz_attempts SET last_camera_frame_at = NOW(), camera_status = 'active' WHERE id = $1",
-                    att_uuid
-                )
 
             return {
                 "id": str(snap_id),
+                "saved": True,
                 "quizId": str(q_uuid),
                 "studentUserId": str(u_uuid),
                 "attemptId": str(att_uuid) if att_uuid else None,

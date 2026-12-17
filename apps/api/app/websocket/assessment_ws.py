@@ -253,8 +253,7 @@ class AssessmentHub:
                 q_uuid = _safe_uuid(quiz_id)
                 u_uuid = _safe_uuid(user_id)
                 if q_uuid and u_uuid:
-                    from app.services.snapshot_storage import store_snapshot_image
-                    stored_frame = await store_snapshot_image(q_uuid, u_uuid, frame)
+                    from app.services.snapshot_storage import snapshot_quota_allows
                     async with get_pg_connection() as conn:
                         att_row = await conn.fetchrow(
                             """
@@ -276,7 +275,12 @@ class AssessmentHub:
                             """,
                             q_uuid, u_uuid
                         )
-                        if not recent_dup:
+                        # Only a few photos per attempt are kept (see app.services.snapshot_storage);
+                        # the camera still counts as active for every frame received.
+                        keep = not recent_dup and await snapshot_quota_allows(
+                            conn, q_uuid, u_uuid, att_id, str(event_type)[:64]
+                        )
+                        if keep:
                             await conn.execute(
                                 """
                                 INSERT INTO quiz_camera_snapshots (
@@ -285,8 +289,9 @@ class AssessmentHub:
                                     gen_random_uuid(), $1, $2, $3, NOW(), $4, $5, NOW()
                                 )
                                 """,
-                                q_uuid, u_uuid, att_id, str(event_type)[:64], stored_frame
+                                q_uuid, u_uuid, att_id, str(event_type)[:64], frame
                             )
+                        if not recent_dup:
                             if att_id:
                                 await conn.execute(
                                     "UPDATE quiz_attempts SET last_camera_frame_at = NOW(), camera_status = 'active' WHERE id = $1",
