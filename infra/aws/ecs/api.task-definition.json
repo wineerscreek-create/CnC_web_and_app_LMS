@@ -48,11 +48,15 @@
         },
         {
           "name": "S3_BUCKET",
-          "value": "<STAGING_BUCKET_NAME>"
+          "value": "<R2_BUCKET_NAME>"
         },
         {
           "name": "S3_REGION",
-          "value": "ap-south-1"
+          "value": "auto"
+        },
+        {
+          "name": "S3_ENDPOINT_URL",
+          "value": "https://<R2_ACCOUNT_ID>.r2.cloudflarestorage.com"
         },
         {
           "name": "COOKIE_SECURE",
@@ -123,6 +127,14 @@
         {
           "name": "EMAIL_SERVICE_API_KEY",
           "valueFrom": "arn:aws:secretsmanager:ap-south-1:<ACCOUNT_ID>:secret:skillsharp/staging/api-<SUFFIX>:EMAIL_SERVICE_API_KEY::"
+        },
+        {
+          "name": "AWS_ACCESS_KEY_ID",
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:<ACCOUNT_ID>:secret:skillsharp/staging/api-<SUFFIX>:AWS_ACCESS_KEY_ID::"
+        },
+        {
+          "name": "AWS_SECRET_ACCESS_KEY",
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:<ACCOUNT_ID>:secret:skillsharp/staging/api-<SUFFIX>:AWS_SECRET_ACCESS_KEY::"
         }
       ],
       "healthCheck": {
