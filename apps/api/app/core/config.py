@@ -230,6 +230,10 @@ class Settings(BaseSettings):
                 problems.append("S3_BUCKET must be set to your active S3 bucket name in production")
             if bool(self.AWS_ACCESS_KEY_ID) != bool(self.AWS_SECRET_ACCESS_KEY):
                 problems.append("Both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set if using static credentials")
+            if self.S3_ENDPOINT_URL and not (self.AWS_ACCESS_KEY_ID and self.AWS_SECRET_ACCESS_KEY):
+                problems.append(
+                    "S3_ENDPOINT_URL (e.g. Cloudflare R2) needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"
+                )
         if self.ALLOW_DEV_ENDPOINTS:
             problems.append("ALLOW_DEV_ENDPOINTS must be false in production")
         if not self.COOKIE_SECURE:

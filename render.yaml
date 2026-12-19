@@ -70,11 +70,13 @@ services:
         sync: false
       - key: S3_REGION
         value: ap-south-1
+      # Cloudflare R2: set S3_ENDPOINT_URL to https://<R2_ACCOUNT_ID>.r2.cloudflarestorage.com
+      # and S3_REGION to auto. Leave S3_ENDPOINT_URL unset for Amazon S3.
+      - key: S3_ENDPOINT_URL
+        sync: false
       - key: AWS_ACCESS_KEY_ID
         sync: false
       - key: AWS_SECRET_ACCESS_KEY
-        sync: false
-      - key: S3_ENDPOINT_URL
         sync: false
       # AI & Speech-to-Text (set keys in Render Dashboard; never commit values)
       - key: AI_PROVIDER
@@ -194,11 +196,13 @@ services:
         sync: false
       - key: S3_REGION
         value: ap-south-1
+      # Cloudflare R2: set S3_ENDPOINT_URL to https://<R2_ACCOUNT_ID>.r2.cloudflarestorage.com
+      # and S3_REGION to auto. Leave S3_ENDPOINT_URL unset for Amazon S3.
+      - key: S3_ENDPOINT_URL
+        sync: false
       - key: AWS_ACCESS_KEY_ID
         sync: false
       - key: AWS_SECRET_ACCESS_KEY
-        sync: false
-      - key: S3_ENDPOINT_URL
         sync: false
       # AI & Speech-to-Text (set keys in Render Dashboard; never commit values)
       - key: AI_PROVIDER

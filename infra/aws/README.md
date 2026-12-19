@@ -10,7 +10,8 @@ Before using any file, replace the placeholders:
 |---|---|---|
 | `<ACCOUNT_ID>` | Your 12-digit AWS account id (top-right menu in the Console) | No |
 | `<SUFFIX>` | The 6 random characters AWS adds to each Secrets Manager ARN | No |
-| `<STAGING_BUCKET_NAME>` | The S3 bucket created in guide step 3.3 | No |
+| `<R2_BUCKET_NAME>` | The Cloudflare R2 bucket for staging files, e.g. `skillsharp-staging-files` | No |
+| `<R2_ACCOUNT_ID>` | Your Cloudflare account ID (R2 overview page); it forms the R2 endpoint | No |
 | `<IMAGE_TAG>` | The git commit SHA the ECR push workflow printed | No |
 | `<FRONTEND_ORIGIN>` | The frontend URL allowed to call the API, e.g. `https://staging.example.com` | No |
 
@@ -30,13 +31,23 @@ Manager and are referenced by ARN.
 `iam/` holds IAM policies (IAM > Policies > Create policy > JSON):
 
 - `ecs-execution-secrets-policy.json`: attach to the ECS **execution role**, together with the AWS-managed `AmazonECSTaskExecutionRolePolicy`. It lets ECS read the two staging secrets and create log groups.
-- `ecs-task-s3-policy.json`: attach to the ECS **task role**. The app may use only the staging bucket, with no access keys.
+- The ECS **task role** needs no policy for now. Files live in Cloudflare R2, outside AWS, so the app signs in to R2 with an R2 API token stored in Secrets Manager instead of an IAM role.
 - `github-actions-trust-policy.json` and `github-actions-ecr-push-policy.json`: the role that `.github/workflows/aws-ecr-push.yml` assumes through GitHub OIDC. It can only push to the two ECR repositories, and only from `main`.
 
 ## Settings the task definitions use
 
 All of them come from `apps/api/app/core/config.py` and `apps/email-service/src`.
 
-- Plain values: `ENV=production`, `RUN_MIGRATIONS_ON_STARTUP=false`, `STORAGE_DRIVER=s3`, `S3_BUCKET`, `S3_REGION`, `TRUSTED_PROXY_HOPS=1` (one load balancer in front), `EMAIL_PROVIDER=nodemailer`, `EMAIL_SERVICE_URL=http://email:3001`, `AI_PROVIDER=mock` for staging, `CORS_ORIGINS`, `PUBLIC_WEB_URL`.
-- From Secrets Manager `skillsharp/staging/api`: `DATABASE_URL` (role `cnc_lms_app`), `MIGRATION_DATABASE_URL` (role `cnc_owner`, migrate task only), `REDIS_URL` (`rediss://...`), `JWT_SECRET`, `EMAIL_SERVICE_API_KEY`.
+- Plain values: `ENV=production`, `RUN_MIGRATIONS_ON_STARTUP=false`, `STORAGE_DRIVER=s3` (R2 uses the S3 driver), `S3_BUCKET`, `S3_REGION=auto`, `S3_ENDPOINT_URL=https://<R2_ACCOUNT_ID>.r2.cloudflarestorage.com`, `TRUSTED_PROXY_HOPS=1` (one load balancer in front), `EMAIL_PROVIDER=nodemailer`, `EMAIL_SERVICE_URL=http://email:3001`, `AI_PROVIDER=mock` for staging, `CORS_ORIGINS`, `PUBLIC_WEB_URL`.
+- From Secrets Manager `skillsharp/staging/api`: `DATABASE_URL` (role `cnc_lms_app`), `MIGRATION_DATABASE_URL` (role `cnc_owner`, migrate task only), `REDIS_URL` (`rediss://...`), `JWT_SECRET`, `EMAIL_SERVICE_API_KEY`, and the R2 token's keys under the names the app reads, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (API and worker only).
 - From Secrets Manager `skillsharp/staging/email`: `MAILJET_API_KEY`, `MAILJET_SECRET_KEY`, `EMAIL_SERVICE_API_KEY`, `EMAIL_FROM`.
+
+## Checking storage
+
+After the R2 bucket and keys are in place, run the API task definition once as a
+one-off task with the command override `python,-m,app.services.storage_check`.
+It uploads, reads, links and deletes one tiny file under `imports/healthcheck/`
+using the app's own storage code, and exits with an error if any step fails.
+
+Exam camera snapshots are not stored in R2: the API keeps at most 10 photos per
+student per exam in PostgreSQL (see `apps/api/app/services/snapshot_storage.py`).

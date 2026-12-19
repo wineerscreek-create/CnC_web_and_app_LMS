@@ -140,7 +140,7 @@ export function CameraFeed({
     };
   }, [required, onStatusChange, onStateChange, quizId, captureSnapshots, retryNonce]);
 
-  // Periodic snapshot capture every 5 seconds
+  // Periodic snapshot capture every 10 seconds (the server keeps only a few per attempt)
   useEffect(() => {
     if (!captureSnapshots || !active) return;
 

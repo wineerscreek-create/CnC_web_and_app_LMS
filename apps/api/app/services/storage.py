@@ -1,6 +1,7 @@
 """Object storage behind one clean interface.
 
-Production driver is **Amazon S3** with private buckets and expiring signed URLs — recordings,
+Production driver speaks the **S3 API** (Amazon S3, or Cloudflare R2 through
+``S3_ENDPOINT_URL``) with private buckets and expiring signed URLs — recordings,
 resumes, assignment attachments, generated reports and certificates are never publicly readable.
 A local filesystem driver with HMAC-signed, expiring links implements the same contract so the
 application is fully runnable without AWS credentials.
@@ -375,10 +376,11 @@ class S3StorageDriver(StorageDriver):
         from botocore.config import Config
 
         self._bucket = settings.S3_BUCKET
+        self._custom_endpoint = bool(settings.S3_ENDPOINT_URL)
         self._client = boto3.client(
             "s3",
             region_name=settings.S3_REGION,
-            endpoint_url=settings.S3_ENDPOINT_URL,
+            endpoint_url=settings.S3_ENDPOINT_URL or None,
             aws_access_key_id=settings.AWS_ACCESS_KEY_ID,
             aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY,
             config=Config(signature_version="s3v4", retries={"max_attempts": 3}),
@@ -394,14 +396,19 @@ class S3StorageDriver(StorageDriver):
         _validate_key(key)
         checksum = hashlib.sha256(data).hexdigest()
 
+        # Amazon S3: ask for SSE-S3 encryption. S3-compatible stores such as
+        # Cloudflare R2 (S3_ENDPOINT_URL set) encrypt every object themselves and
+        # don't implement the x-amz-server-side-encryption header.
+        extra = {} if self._custom_endpoint else {"ServerSideEncryption": "AES256"}
+
         def _put() -> None:
             self._client.put_object(
                 Bucket=self._bucket,
                 Key=key,
                 Body=data,
                 ContentType=content_type,
-                ServerSideEncryption="AES256",
                 Metadata={"sha256": checksum},
+                **extra,
             )
 
         await asyncio.to_thread(_put)
@@ -440,6 +447,16 @@ class S3StorageDriver(StorageDriver):
         )
 
     async def signed_upload(self, key: str, *, ttl: int, content_type: str) -> dict:
+        if self._custom_endpoint:
+            # Cloudflare R2 and most S3-compatible stores have no presigned POST:
+            # upload through the API instead, which also enforces MAX_UPLOAD_BYTES.
+            return {
+                "strategy": "direct",
+                "url": f"{settings.API_V1_PREFIX}/student/practice/upload",
+                "fields": {"key": _validate_key(key), "contentType": content_type},
+                "expiresIn": ttl,
+            }
+
         def _post() -> dict:
             return self._client.generate_presigned_post(
                 Bucket=self._bucket,

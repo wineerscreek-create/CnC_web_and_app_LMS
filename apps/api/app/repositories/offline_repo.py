@@ -592,13 +592,24 @@ class OfflineRepository:
                             )
 
                             # Ingest offline camera snapshots if present in payload
-                            raw_snapshots = payload.get("snapshots") or []
-                            for snap in raw_snapshots:
+                            # Only a few photos per attempt are kept (see app.services.snapshot_storage).
+                            from app.services.snapshot_storage import select_offline_snapshots
+                            raw_snapshots = [
+                                s for s in (payload.get("snapshots") or [])
+                                if isinstance(s, dict) and (s.get("imageData") or s.get("frame") or s.get("image"))
+                            ]
+                            already_saved = await conn.fetchval(
+                                """
+                                SELECT COUNT(*) FROM quiz_camera_snapshots
+                                WHERE quiz_id = $1 AND student_user_id = $2
+                                  AND attempt_id IS NOT DISTINCT FROM $3
+                                """,
+                                quiz_id, u_uuid, attempt_id,
+                            )
+                            for snap in select_offline_snapshots(raw_snapshots, already_saved=int(already_saved or 0)):
                                 snap_data = snap.get("imageData") or snap.get("frame") or snap.get("image") or ""
                                 evt_type = snap.get("eventType") or "PERIODIC"
                                 if snap_data:
-                                    from app.services.snapshot_storage import store_snapshot_image
-                                    snap_data = await store_snapshot_image(quiz_id, u_uuid, snap_data)
                                     await conn.execute(
                                         """
                                         INSERT INTO quiz_camera_snapshots (
