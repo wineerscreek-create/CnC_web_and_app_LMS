@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import uuid
 from datetime import date, datetime
@@ -14,11 +16,14 @@ from pydantic import BaseModel, Field
 from app.authz.context import ScopeContext
 from app.authz.guards import require_role
 from app.authz.roles import Role
-from app.core.errors import NotFound, RoleForbidden, ValidationError
+from app.core.errors import Conflict, NotFound, RoleForbidden, ServiceUnavailable, ValidationError
+from app.core.logging import get_logger
 from app.core.security import decode_token
 from app.db.postgres import get_pg_connection
 from app.authz.audit import write_audit
 from app.services.storage import get_storage, put_object
+
+log = get_logger("app.careers")
 
 
 def _optional_user_uuid(request: Request) -> uuid.UUID | None:
@@ -156,6 +161,15 @@ async def get_public_job(slug_or_id: str) -> dict[str, Any]:
         return {"success": True, "data": _ser_job(row)}
 
 
+def _sanitize_resume_filename(raw_name: str | None) -> str:
+    base = os.path.basename((raw_name or "resume.pdf").replace("\\", "/")).strip()
+    if not base:
+        return "resume.pdf"
+    stem, ext = os.path.splitext(base)
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")[:80] or "resume"
+    return f"{safe_stem}{ext.lower()}"
+
+
 @router.post("/jobs/{job_id}/apply")
 async def apply_to_job(
     job_id: str,
@@ -174,24 +188,29 @@ async def apply_to_job(
     except (ValueError, TypeError):
         raise NotFound("Invalid job ID.")
 
-    fname = (resume.filename or "resume.pdf").strip()
-    lower_fn = fname.lower()
-    if not lower_fn.endswith(ALLOWED_RESUME_EXTS):
+    email_norm = candidateEmail.strip().lower()
+    if "@" not in email_norm or "." not in email_norm.split("@", 1)[-1]:
+        raise ValidationError("Please provide a valid email address.")
+    if not math.isfinite(experienceYears) or experienceYears < 0 or experienceYears > 80:
+        raise ValidationError("Experience years must be between 0 and 80.")
+
+    fname = _sanitize_resume_filename(resume.filename)
+    if not fname.endswith(ALLOWED_RESUME_EXTS):
         raise ValidationError("Resume must be a PDF, DOC, or DOCX file.")
     raw = await resume.read(MAX_RESUME_BYTES + 1)
     if not raw:
         raise ValidationError("Uploaded resume file is empty.")
     if len(raw) > MAX_RESUME_BYTES:
         raise ValidationError("Resume exceeds 10 MB limit.")
-    if lower_fn.endswith(".pdf") and not raw.startswith(b"%PDF"):
+    if fname.endswith(".pdf") and not raw.startswith(b"%PDF"):
         raise ValidationError("Uploaded PDF file is invalid.")
 
     user_uuid = _optional_user_uuid(request)
     tracking = f"APP-{uuid.uuid4().hex[:8].upper()}"
     app_id = uuid.uuid4()
     storage_key = f"careers/resumes/{j_uuid}/{app_id}/{fname}"
-    await put_object(storage_key, raw, content_type=resume.content_type or "application/pdf")
 
+    # Verify job availability, duplicate application, and optional user_id BEFORE uploading to object storage
     async with get_pg_connection() as conn:
         job = await conn.fetchrow("SELECT id, title, status, application_deadline FROM job_postings WHERE id = $1", j_uuid)
         if not job or job["status"] != "OPEN":
@@ -199,28 +218,62 @@ async def apply_to_job(
         if job["application_deadline"] and job["application_deadline"] < date.today():
             raise ValidationError("The application deadline for this opening has passed.")
 
-        row = await conn.fetchrow(
+        dup = await conn.fetchval(
             """
-            INSERT INTO job_applications (
-                id, job_id, user_id, tracking_code, candidate_name, candidate_email,
-                phone, portfolio_url, resume_storage_key, resume_filename, cover_letter,
-                experience_years, current_stage
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'APPLIED')
-            RETURNING id, tracking_code, current_stage, created_at
+            SELECT 1 FROM job_applications
+            WHERE job_id = $1 AND LOWER(candidate_email) = LOWER($2)
+            LIMIT 1
             """,
-            app_id,
             j_uuid,
-            user_uuid,
-            tracking,
-            candidateName.strip(),
-            candidateEmail.strip().lower(),
-            phone,
-            portfolioUrl,
-            storage_key,
-            fname,
-            coverLetter,
-            float(experienceYears),
+            email_norm,
         )
+        if dup:
+            raise Conflict("You have already applied for this position with this email address.")
+
+        if user_uuid is not None:
+            user_exists = await conn.fetchval("SELECT 1 FROM users WHERE id = $1", user_uuid)
+            if not user_exists:
+                user_uuid = None
+
+    try:
+        await put_object(storage_key, raw, content_type=resume.content_type or "application/pdf")
+    except (ValidationError, ServiceUnavailable):
+        raise
+    except Exception as exc:
+        log.error("career_resume_upload_failed", extra={"job_id": str(j_uuid), "error_type": type(exc).__name__, "error": str(exc)})
+        raise ServiceUnavailable("Resume upload service is temporarily unavailable. Please try again shortly.") from exc
+
+    try:
+        async with get_pg_connection() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO job_applications (
+                    id, job_id, user_id, tracking_code, candidate_name, candidate_email,
+                    phone, portfolio_url, resume_storage_key, resume_filename, cover_letter,
+                    experience_years, current_stage
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'APPLIED')
+                RETURNING id, tracking_code, current_stage, created_at
+                """,
+                app_id,
+                j_uuid,
+                user_uuid,
+                tracking,
+                candidateName.strip(),
+                email_norm,
+                phone.strip() if phone else None,
+                portfolioUrl.strip() if portfolioUrl else None,
+                storage_key,
+                fname,
+                coverLetter.strip() if coverLetter else None,
+                float(experienceYears),
+            )
+    except Exception:
+        try:
+            await get_storage().delete(storage_key)
+        except Exception:
+            pass
+        raise
+
     return {
         "success": True,
         "data": {
@@ -434,8 +487,12 @@ async def sa_download_resume(app_id: str, ctx: ScopeContext = SuperAdminOnly) ->
         row = await conn.fetchrow("SELECT resume_storage_key, resume_filename FROM job_applications WHERE id = $1", a_uuid)
         if not row or not row["resume_storage_key"]:
             raise NotFound("Resume not found.")
-    data = await get_storage().get(row["resume_storage_key"])
-    fn = row["resume_filename"] or "resume.pdf"
+    try:
+        data = await get_storage().get(row["resume_storage_key"])
+    except Exception as exc:
+        log.error("career_resume_download_failed", extra={"app_id": app_id, "error_type": type(exc).__name__, "error": str(exc)})
+        raise ServiceUnavailable("Resume storage is temporarily unavailable.") from exc
+    fn = _sanitize_resume_filename(row["resume_filename"] or "resume.pdf")
     return Response(content=data, media_type="application/octet-stream", headers={"Content-Disposition": f'attachment; filename="{fn}"'})
 
 

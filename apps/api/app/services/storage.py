@@ -23,7 +23,6 @@ from app.core.security import sign_payload, verify_signed_payload
 log = get_logger("app.storage")
 
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
-ALLOWED_PREFIXES = ("students/", "assignments/", "reports/", "certificates/", "imports/")
 ALLOWED_PREFIXES = ("students/", "assignments/", "reports/", "certificates/", "imports/", "ebooks/", "banners/", "avatars/", "trainers/", "proctoring/", "careers/")
 
 # A database column that holds "storage-key:<object key>" points at a private

@@ -342,29 +342,54 @@ async def test_trainer_offline_readiness_endpoint(trainer_ctx):
     async with get_pg_connection() as conn:
         await conn.execute(
             """
-            INSERT INTO users (id, name, email, password_hash, role, status, created_at, updated_at)
-            VALUES ($1, 'Lead Trainer Readiness', $2, 'hash', 'TRAINER', 'ACTIVE', NOW(), NOW())
+            INSERT INTO institutions (id, name, code, status, created_at, updated_at)
+            VALUES ($1, 'Readiness Test College', $2, 'ACTIVE', NOW(), NOW())
+            ON CONFLICT (id) DO NOTHING
+            """,
+            trainer_ctx.college_id,
+            f"RTC_{str(trainer_ctx.college_id)[:8]}",
+        )
+        await conn.execute(
+            """
+            INSERT INTO users (id, institution_id, name, email, password_hash, role, status, created_at, updated_at)
+            VALUES ($1, $2, 'Lead Trainer Readiness', $3, 'hash', 'TRAINER', 'ACTIVE', NOW(), NOW())
             ON CONFLICT (id) DO NOTHING
             """,
             trainer_ctx.user_id,
+            trainer_ctx.college_id,
             trainer_ctx.email,
         )
         await conn.execute(
             """
             INSERT INTO quizzes (
                 id, title, kind, duration_minutes, max_score, allow_retake,
-                opens_at, closes_at, questions, status, created_at, updated_at
+                opens_at, closes_at, questions, status, creator_trainer_id, institution_id, created_at, updated_at
             ) VALUES (
                 $1, 'Readiness Test Assessment', 'quiz', 60, 100, false,
-                NOW() - INTERVAL '1 hour', NOW() + INTERVAL '2 days', '[]'::jsonb, 'active', NOW(), NOW()
+                NOW() - INTERVAL '1 hour', NOW() + INTERVAL '2 days', '[]'::jsonb, 'active', $2, $3, NOW(), NOW()
             )
             """,
             quiz_id,
+            trainer_ctx.user_id,
+            trainer_ctx.college_id,
         )
 
     res = await get_trainer_assessment_offline_readiness(str(quiz_id), trainer_ctx)
     assert res["success"] is True
     data = res["data"]
+
+    # Another trainer in a different institution must still receive ScopeForbidden
+    from app.core.errors import ScopeForbidden
+    other_trainer_ctx = ScopeContext(
+        user_id=uuid.uuid4(),
+        role=Role.TRAINER,
+        college_id=uuid.uuid4(),
+        department_id=uuid.uuid4(),
+        session_id=f"other-trainer-{uuid.uuid4()}",
+        email=f"other_{uuid.uuid4().hex[:6]}@test.internal",
+    )
+    with pytest.raises(ScopeForbidden):
+        await get_trainer_assessment_offline_readiness(str(quiz_id), other_trainer_ctx)
     assert data["quizId"] == str(quiz_id)
     assert data["durationMinutes"] == 60
     assert "downloadedPackagesCount" in data
