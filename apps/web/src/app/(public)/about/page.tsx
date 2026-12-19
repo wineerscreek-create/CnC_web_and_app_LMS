@@ -108,12 +108,20 @@ export default function AboutPage() {
               Learn → Practise → Improve → Become Employable
             </h3>
           </div>
-          <Button asChild variant="primary" size="md">
-            <Link href="/courses">
-              Explore Programs
-              <ArrowRight className="size-4 ml-1" />
-            </Link>
-          </Button>
+          <div className="flex flex-wrap gap-3">
+            <Button asChild variant="primary" size="md">
+              <Link href="/courses">
+                Explore Programs
+                <ArrowRight className="size-4 ml-1" />
+              </Link>
+            </Button>
+            <Button asChild variant="secondary" size="md">
+              <Link href="/about/careers">
+                Careers at SkillSharp
+                <ArrowRight className="size-4 ml-1" />
+              </Link>
+            </Button>
+          </div>
         </div>
       </div>
     </div>

@@ -15,9 +15,11 @@ import { useAppSelector } from '@/store';
 const LINKS = [
   { label: 'Home', href: '/' },
   { label: 'Programs', href: '/courses' },
+  { label: 'Services', href: '/services' },
   { label: 'Trainers', href: '/trainers' },
   { label: 'Announcements', href: '/announcements' },
   { label: 'About', href: '/about' },
+  { label: 'Careers', href: '/about/careers' },
   { label: 'Contact', href: '/contact' },
 ];
 

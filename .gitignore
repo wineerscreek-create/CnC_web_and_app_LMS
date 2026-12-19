@@ -180,9 +180,11 @@ apps/game/winners-creek/CLAUDE.md
 **/__MACOSX/
 apps/game/email-games/email-games/tests/
 
-# 11. IDE & OS Junk
+# 11. IDE, Deployment Metadata & OS Junk
 .vscode/
 .idea/
+.vercel/
+**/.vercel/
 .DS_Store
 Thumbs.db
 

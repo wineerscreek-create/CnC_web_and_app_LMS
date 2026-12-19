@@ -646,8 +646,14 @@ class AssessmentReportRepository:
                 """,
                 u_uuid,
             )
+            from app.repositories.excel_assessment_repo import (
+                build_excel_assessment_items,
+                get_student_latest_excel_assessment,
+            )
+            excel_row = await get_student_latest_excel_assessment(conn, u_uuid)
+            excel_items = build_excel_assessment_items(excel_row)
 
-        if not rows:
+        if not rows and not excel_items:
             return {
                 "averagePercentage": 0.0,
                 "totalCompleted": 0,
@@ -660,22 +666,41 @@ class AssessmentReportRepository:
                 "topicBreakdown": [],
             }
 
-        total_reports = len(rows)
-        passed_count = sum(1 for r in rows if r["result_status"] == "PASSED")
-        failed_count = total_reports - passed_count
-        percentages = [float(r["percentage"]) for r in rows]
-        avg_pct = round(sum(percentages) / max(1, total_reports), 2)
-        best_pct = max(percentages)
-        latest_pct = percentages[-1]
-
-        # Improvement trend (chronological)
-        trend = [
+        combined_entries: list[dict[str, Any]] = [
             {
                 "date": r["submitted_at"].strftime("%Y-%m-%d") if r["submitted_at"] else "",
                 "title": r["assessment_title"],
                 "percentage": float(r["percentage"]),
+                "passed": r["result_status"] == "PASSED",
             }
-            for r in rows[-10:]
+            for r in rows
+            if r["percentage"] is not None
+        ]
+        for ex in excel_items:
+            if ex.get("percentage") is not None:
+                combined_entries.append({
+                    "date": str(ex.get("submittedAt") or "")[:10],
+                    "title": ex["title"],
+                    "percentage": float(ex["percentage"]),
+                    "passed": bool(ex.get("passed")),
+                })
+
+        total_reports = len(combined_entries)
+        passed_count = sum(1 for e in combined_entries if e["passed"])
+        failed_count = total_reports - passed_count
+        percentages = [e["percentage"] for e in combined_entries]
+        avg_pct = round(sum(percentages) / max(1, total_reports), 2) if total_reports else 0.0
+        best_pct = max(percentages) if percentages else 0.0
+        latest_pct = percentages[-1] if percentages else 0.0
+
+        # Improvement trend (chronological)
+        trend = [
+            {
+                "date": e["date"],
+                "title": e["title"],
+                "percentage": e["percentage"],
+            }
+            for e in combined_entries[-10:]
         ]
 
         # Aggregate topic breakdown
@@ -1077,9 +1102,22 @@ class AssessmentReportRepository:
                 trainer_assigned = await conn.fetchval(
                     """
                     SELECT 1 FROM quizzes q
-                    WHERE q.id = $1 AND (
-                        q.creator_trainer_id = $2 OR q.institution_id = $3 OR q.batch_id IS NOT NULL
-                    )
+                    WHERE q.id = $1
+                      AND ($3::uuid IS NULL OR q.institution_id = $3)
+                      AND (
+                          q.creator_trainer_id = $2
+                          OR EXISTS (
+                              SELECT 1 FROM batch_trainers bt
+                              WHERE bt.trainer_user_id = $2 AND bt.status = 'ACTIVE'
+                                AND (
+                                    bt.batch_id = q.batch_id
+                                    OR EXISTS (
+                                        SELECT 1 FROM quiz_batch_assignments qba
+                                        WHERE qba.quiz_id = q.id AND qba.batch_id = bt.batch_id
+                                    )
+                                )
+                          )
+                      )
                     LIMIT 1
                     """,
                     q_uuid,

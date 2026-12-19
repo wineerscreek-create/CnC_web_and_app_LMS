@@ -19,6 +19,7 @@ from typing import Any, Optional
 from bson import ObjectId
 
 from app.authz.context import ScopeContext
+from app.authz.guards import require_student_in_scope
 from app.authz.roles import Role
 from app.core.errors import NotFound, ScopeForbidden, ValidationError
 from app.db.mongo import get_db, serialize
@@ -56,6 +57,7 @@ async def submit_complete_trainer_evaluation(
     if settings.USE_POSTGRES:
         from app.db.postgres import get_pg_connection
         s_uuid = _uuid.UUID(str(payload["studentUserId"]))
+        await require_student_in_scope(ctx, str(s_uuid))
         now = _now()
 
         async with get_pg_connection() as conn:
@@ -424,8 +426,18 @@ async def get_evaluation_report(
             raise NotFound("Evaluation report not found.")
 
         async with get_pg_connection() as conn:
-            row = await conn.fetchrow("SELECT report_data FROM eedi_evaluations WHERE id = $1", r_uuid)
-            if not row or not row["report_data"]:
+            row = await conn.fetchrow(
+                "SELECT participant_user_id, trainer_user_id, institution_id, report_data FROM eedi_evaluations WHERE id = $1",
+                r_uuid,
+            )
+            if not row:
+                raise NotFound("Evaluation report not found.")
+            if ctx.role == Role.STUDENT:
+                if str(row["participant_user_id"]) != str(ctx.user_id):
+                    raise ScopeForbidden("You can only view your own evaluation report.")
+            elif ctx.role != Role.SUPER_ADMIN:
+                await require_student_in_scope(ctx, str(row["participant_user_id"]))
+            if not row["report_data"]:
                 raise NotFound("Evaluation report not found.")
             data = _json.loads(row["report_data"]) if isinstance(row["report_data"], str) else row["report_data"]
             return data
@@ -457,6 +469,12 @@ async def get_latest_participant_report(
             s_uuid = _uuid.UUID(str(student_user_id))
         except Exception:
             return None
+
+        if ctx.role == Role.STUDENT:
+            if str(s_uuid) != str(ctx.user_id):
+                raise ScopeForbidden("You can only view your own evaluation report.")
+        elif ctx.role != Role.SUPER_ADMIN:
+            await require_student_in_scope(ctx, str(s_uuid))
 
         async with get_pg_connection() as conn:
             row = await conn.fetchrow("""

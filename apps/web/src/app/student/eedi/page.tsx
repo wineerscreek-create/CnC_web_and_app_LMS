@@ -105,6 +105,7 @@ export default function StudentEediPage() {
         {(data) => {
           const student = data.student ?? {};
           const overall = data.overall ?? {};
+          const excelBaseline = data.excelBaseline ?? null;
           const pillars = data.pillars ?? [];
           const history = data.history ?? [];
           const paramChanges = data.parameterChanges ?? [];
@@ -267,6 +268,44 @@ export default function StudentEediPage() {
                   </div>
                 </CardBody>
               </Card>
+
+              {excelBaseline && (
+                <Card>
+                  <CardHeader>
+                    <div>
+                      <CardTitle className="flex items-center gap-2">
+                        <FileSpreadsheet className="size-4 text-primary" />
+                        Semester {excelBaseline.semester ?? student.semester ?? 3} Excel Assessment Record ({excelBaseline.source_sheet || 'Sheet'})
+                      </CardTitle>
+                      <CardSubtitle>
+                        Official imported classroom &amp; soft-skills marks preserved from institutional assessment sheet
+                      </CardSubtitle>
+                    </div>
+                  </CardHeader>
+                  <CardBody className="space-y-3 text-sm">
+                    <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-4">
+                      <div>Attendance: <strong>{excelBaseline.attendance_raw ?? '—'}</strong> ({excelBaseline.attendance_out_of_10 ?? '—'}/10)</div>
+                      <div>Mid-Sem (15): <strong>{excelBaseline.mid_sem_out_of_15 ?? '—'}</strong></div>
+                      <div>Mid-Sem (10): <strong>{excelBaseline.mid_sem_out_of_10 ?? '—'}</strong></div>
+                      <div>Written (100): <strong>{excelBaseline.written_assessment_100 ?? '—'}</strong></div>
+                      <div>Presentation Total: <strong>{excelBaseline.presentation_total ?? '—'}/14</strong></div>
+                      <div>Team Work / Innovation: <strong>{excelBaseline.team_work ?? '—'} / {excelBaseline.innovation ?? '—'}</strong></div>
+                      <div>Problem Solving / Grooming: <strong>{excelBaseline.problem_solving ?? '—'} / {excelBaseline.grooming ?? '—'}</strong></div>
+                      <div>CV / Notebook: <strong>{excelBaseline.cv_status ?? '—'}</strong> / <strong>{excelBaseline.soft_skill_notebook ?? '—'}</strong></div>
+                    </div>
+                    <div className="grid gap-3 sm:grid-cols-3 text-xs text-ink-2">
+                      <div>Self Awareness: <strong>{excelBaseline.self_awareness ?? '—'}</strong></div>
+                      <div>Confidence: <strong>{excelBaseline.confidence_level ?? '—'}</strong></div>
+                      <div>Interpersonal: <strong>{excelBaseline.interpersonal_level ?? '—'}</strong></div>
+                    </div>
+                    {excelBaseline.trainer_feedback && (
+                      <p className="rounded-lg border border-line-soft bg-muted/40 p-3 text-xs text-ink-2">
+                        <strong>Trainer Remarks:</strong> {excelBaseline.trainer_feedback}
+                      </p>
+                    )}
+                  </CardBody>
+                </Card>
+              )}
 
               <Tabs defaultValue="parameters" className="space-y-4">
                 <TabsList>

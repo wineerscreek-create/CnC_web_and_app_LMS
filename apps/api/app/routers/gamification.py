@@ -93,29 +93,110 @@ async def participant_list_games(
 ) -> dict[str, Any]:
     """List all PUBLISHED games along with participant's personal best scores and attempts."""
     games = await GameRepository.list_games(status="PUBLISHED", category=category)
-    history = await GameRepository.get_participant_game_history(ctx.user_id, limit=50)
+    from app.db.postgres import get_pg_connection
+    from uuid import UUID
 
-    # Compute best scores and attempts per game
-    stats_by_game: dict[str, dict[str, Any]] = {}
-    for h in history:
-        gid = str(h.get("game_id"))
-        if gid not in stats_by_game:
-            stats_by_game[gid] = {"best_score": 0, "attempts": 0}
-        stats_by_game[gid]["attempts"] += 1
-        score = h.get("raw_score") or 0
-        if score > stats_by_game[gid]["best_score"]:
-            stats_by_game[gid]["best_score"] = score
+    p_uuid = UUID(str(ctx.user_id))
+    now = datetime.now(timezone.utc)
+    week_start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    ends_at = (now + timedelta(days=(6 - now.weekday()))).replace(hour=23, minute=59, second=59)
+
+    async with get_pg_connection() as conn:
+        per_game_rows = await conn.fetch(
+            """
+            SELECT game_id,
+                   COUNT(*) FILTER (WHERE UPPER(status::text) IN ('COMPLETED', 'IN_PROGRESS')) AS active_attempts,
+                   MAX(raw_score) FILTER (WHERE UPPER(status::text) = 'COMPLETED') AS best_score,
+                   COUNT(*) FILTER (WHERE UPPER(status::text) = 'COMPLETED' AND raw_score > 0) AS completed_pos_cnt,
+                   COUNT(*) FILTER (WHERE UPPER(status::text) = 'COMPLETED') AS completed_cnt,
+                   COUNT(*) FILTER (WHERE UPPER(status::text) = 'IN_PROGRESS') AS in_progress_cnt
+            FROM game_attempts
+            WHERE participant_user_id = $1
+            GROUP BY game_id
+            """,
+            p_uuid,
+        )
+        stats_by_game = {str(r["game_id"]): dict(r) for r in per_game_rows}
+
+        xp_row = await conn.fetchrow(
+            """
+            SELECT COALESCE(SUM(xp_earned), 0) AS total_xp,
+                   COALESCE(SUM(xp_earned) FILTER (WHERE started_at >= $2 AND started_at <= $3), 0) AS weekly_xp,
+                   COUNT(*) AS total_played
+            FROM game_attempts
+            WHERE participant_user_id = $1
+            """,
+            p_uuid,
+            week_start,
+            ends_at,
+        )
+        total_xp = int(xp_row["total_xp"] or 0) if xp_row else 0
+        weekly_earned = int(xp_row["weekly_xp"] or 0) if xp_row else 0
+        total_played = int(xp_row["total_played"] or 0) if xp_row else 0
+
+        date_rows = await conn.fetch(
+            """
+            SELECT DISTINCT DATE(started_at AT TIME ZONE 'UTC') AS d
+            FROM game_attempts
+            WHERE participant_user_id = $1 AND started_at >= NOW() - INTERVAL '60 days'
+            ORDER BY d DESC
+            """,
+            p_uuid,
+        )
+        active_dates = {r["d"] for r in date_rows if r["d"] is not None}
+        today_utc = now.date()
+        cursor_date = today_utc if today_utc in active_dates else (today_utc - timedelta(days=1))
+        streak_days = 0
+        while cursor_date in active_dates:
+            streak_days += 1
+            cursor_date -= timedelta(days=1)
+
+        leaderboard_rows: list[dict[str, Any]] = []
+        if ctx.college_id:
+            lb = await conn.fetch(
+                """
+                SELECT u.id, u.name, SUM(COALESCE(ga.xp_earned, 0)) AS total_xp,
+                       MAX(ga.raw_score) FILTER (WHERE ga.status = 'COMPLETED') AS best_score
+                FROM game_attempts ga
+                JOIN users u ON u.id = ga.participant_user_id AND u.deleted_at IS NULL
+                WHERE ga.institution_id = $1
+                GROUP BY u.id, u.name
+                ORDER BY total_xp DESC, best_score DESC NULLS LAST
+                LIMIT 5
+                """,
+                UUID(str(ctx.college_id)),
+            )
+            leaderboard_rows = [
+                {
+                    "rank": idx,
+                    "participantUserId": str(r["id"]),
+                    "userId": str(r["id"]),
+                    "name": r["name"],
+                    "xp": int(r["total_xp"] or 0),
+                    "bestScore": float(r["best_score"]) if r["best_score"] is not None else None,
+                }
+                for idx, r in enumerate(lb, start=1)
+            ]
 
     items = []
     for g in games:
         gid = str(g["id"])
-        st = stats_by_game.get(gid, {"best_score": 0, "attempts": 0})
+        st = stats_by_game.get(gid)
         # Check active assignment for participant
         assignment = await GameRepository.get_participant_assignment(ctx.user_id, g["id"])
-        best_score = st["best_score"] if st["attempts"] > 0 else None
+        attempts_cnt = int(st["active_attempts"] or 0) if st else 0
+        best_score = float(st["best_score"]) if st and st["best_score"] is not None else None
         max_att = assignment.get("max_attempts") or 3 if assignment else 3
-        prog = min(100, int((st["attempts"] / max_att) * 100)) if st["attempts"] > 0 else 0
+        prog = min(100, int((attempts_cnt / max_att) * 100)) if attempts_cnt > 0 else 0
         params_list = g.get("supported_parameters") or []
+        if st and int(st["completed_pos_cnt"] or 0) > 0:
+            attempt_status = "COMPLETED_POSITIVE"
+        elif st and int(st["completed_cnt"] or 0) > 0:
+            attempt_status = "COMPLETED_ZERO"
+        elif st and int(st["in_progress_cnt"] or 0) > 0:
+            attempt_status = "IN_PROGRESS"
+        else:
+            attempt_status = "NOT_ATTEMPTED"
 
         items.append({
             "id": gid,
@@ -132,7 +213,8 @@ async def participant_list_games(
             "skillsTrained": params_list,
             "supportedParameters": params_list,
             "bestScore": best_score,
-            "attempts": st["attempts"],
+            "attempts": attempts_cnt,
+            "attemptStatus": attempt_status,
             "progressPercent": prog,
             "isAssigned": assignment is not None,
             "assignment": {
@@ -146,32 +228,30 @@ async def participant_list_games(
     categories = sorted(list({g.get("category") for g in games if g.get("category")}))
 
     # Badges for participant
-    badges = []
-    try:
-        from app.routers.student import _earned_badges
-        badges = await _earned_badges(ctx)
-    except Exception:
-        pass
+    from app.routers.student import _earned_badges
+    badges = await _earned_badges(ctx)
 
-    now = datetime.now(timezone.utc)
-    ends_at = (now + timedelta(days=(6 - now.weekday()))).replace(hour=23, minute=59, second=59)
+    level = max(1, (total_xp // 500) + 1)
+    level_floor = (level - 1) * 500
+    level_ceiling = level * 500
+    weekly_target = 500
 
     return {
         "success": True,
         "data": {
             "games": items,
             "categories": categories,
-            "totalPlayed": len(history),
-            "xp": {"total": sum(h.get("xp_earned") or 0 for h in history), "level": 1, "levelFloor": 0, "levelCeiling": 500},
-            "streak": {"days": 1},
+            "totalPlayed": total_played,
+            "xp": {"total": total_xp, "level": level, "levelFloor": level_floor, "levelCeiling": level_ceiling},
+            "streak": {"days": streak_days},
             "weeklyQuest": {
-                "earned": 120,
-                "target": 500,
-                "percent": 24.0,
+                "earned": weekly_earned,
+                "target": weekly_target,
+                "percent": round(min(100.0, (weekly_earned / weekly_target) * 100.0), 1),
                 "endsAt": ends_at.isoformat(),
             },
             "badges": badges,
-            "leaderboard": [],
+            "leaderboard": leaderboard_rows,
         }
     }
 
@@ -331,6 +411,8 @@ async def participant_start_attempt(
                 "questionSetId": str(qset["id"]) if qset else None,
                 "livesRemaining": in_progress["lives_remaining"],
                 "currentDifficulty": in_progress["current_difficulty"],
+                "rawScore": float(in_progress["raw_score"] or 0),
+                "elapsedSeconds": int(in_progress["duration_seconds"] or 0),
                 "firstQuestion": first_question,
                 "timeLimitSeconds": g.get("duration_minutes", 10) * 60,
                 "config": g.get("config", {}),
@@ -341,7 +423,7 @@ async def participant_start_attempt(
     if assignment:
         matching_finished = [
             a for a in past_attempts
-            if str(a.get("assignment_id")) == str(assignment["id"]) and a.get("status") in ("COMPLETED", "FAILED")
+            if str(a.get("assignment_id")) == str(assignment["id"]) and a.get("status") in ("COMPLETED", "FAILED", "TIMED_OUT")
         ]
         if len(matching_finished) >= assignment["max_attempts"]:
             raise ValidationError(f"Maximum attempt limit ({assignment['max_attempts']}) reached for this assignment.")

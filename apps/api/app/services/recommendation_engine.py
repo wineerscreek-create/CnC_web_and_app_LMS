@@ -131,21 +131,33 @@ async def compute_skill_gaps(ctx: ScopeContext) -> dict[str, Any]:
     except Exception:
         pass
 
-    # 2. Fetch Resume Analysis from MongoDB
-    db = get_db()
-    latest_resume = await db.resume_documents.find_one(
-        {"studentUserId": str(ctx.user_id), "deletedAt": None},
-        sort=[("createdAt", -1)]
-    )
+    # 2. Fetch Resume Analysis & Career Goals from PostgreSQL users.preferences
+    latest_resume: dict[str, Any] | None = None
+    placement_goal: dict[str, Any] = {}
+    try:
+        from app.db.postgres import get_pg_connection
+        async with get_pg_connection() as conn:
+            u_row = await conn.fetchrow("SELECT preferences FROM users WHERE id = $1", u_uuid)
+            if u_row and u_row["preferences"]:
+                prefs = u_row["preferences"]
+                if isinstance(prefs, str):
+                    import json as _json
+                    prefs = _json.loads(prefs)
+                if isinstance(prefs, dict):
+                    docs = [d for d in (prefs.get("resume_documents") or []) if not d.get("deletedAt")]
+                    if docs:
+                        latest_resume = docs[-1]
+                    placement_goal = prefs.get("placementGoal") or {}
+    except Exception:
+        pass
+
     resume_analysis = (latest_resume or {}).get("analysis", {})
     resume_missing_skills = resume_analysis.get("missingSkills", [])
     resume_matched_skills = resume_analysis.get("matchedSkills", [])
     target_role = resume_analysis.get("targetRole", "senior-python-backend")
 
-    # 3. Fetch Student Profile & Career Goals
-    profile = await db.student_profiles.find_one({"userId": str(ctx.user_id)}) or {}
-    career_goal = profile.get("careerGoal") or ROLES_DATABASE.get(target_role, {}).get("title", "Software Engineer")
-    interests = profile.get("interests", ["Cloud Computing", "AI & Machine Learning", "Backend Engineering"])
+    career_goal = placement_goal.get("targetRole") or ROLES_DATABASE.get(target_role, {}).get("title", "Software Engineer")
+    interests = placement_goal.get("preferredDomains") or ["Cloud Computing", "AI & Machine Learning", "Backend Engineering"]
 
     # If no weakest pillar found in DB, default to communication or technical
     if not weakest_pillar:

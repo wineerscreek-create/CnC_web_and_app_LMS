@@ -30,7 +30,10 @@ def _recommendation_text(code: str, label: str, pillar: str, score: float, max_s
     return f"Solve analytical and scenario-based exercises for {label} ({code}: {pct}%)."
 
 
-async def get_student_own_eedi_performance(ctx: ScopeContext) -> dict[str, Any]:
+async def get_student_own_eedi_performance(
+    ctx: ScopeContext,
+    semester: int | None = None,
+) -> dict[str, Any]:
     """Returns EEDI performance strictly for the authenticated student (ctx.user_id)."""
     s_uuid = uuid.UUID(str(ctx.user_id))
 
@@ -51,19 +54,36 @@ async def get_student_own_eedi_performance(ctx: ScopeContext) -> dict[str, Any]:
             raise NotFound("Student account not found.")
 
         registry = await EediPerformanceService.get_registered_parameters(conn)
-        semester = int(student["current_semester"] or student["batch_semester"] or 3)
+        requested_semester = semester
+        target_semester = int(semester) if semester is not None else int(student["current_semester"] or student["batch_semester"] or 3)
+        semester = target_semester
 
-        # Only finalized/submitted/locked versions are visible to the student (never internal drafts or audit logs)
+        # Excel assessment baseline (if imported for this student; strictly filtered when ?semester= is explicitly requested)
+        from app.repositories.excel_assessment_repo import (
+            get_student_latest_excel_assessment,
+            map_excel_to_eedi_parameters,
+        )
+        excel_baseline = await get_student_latest_excel_assessment(
+            conn,
+            s_uuid,
+            preferred_semester=semester,
+            strict_semester=(requested_semester is not None),
+        )
+        excel_param_map = map_excel_to_eedi_parameters(excel_baseline)
+
+        # Only finalized/submitted/locked versions for this semester are visible to the student
         submitted_evals = await conn.fetch(
             """
             SELECT id, version_number, evaluation_state, is_locked, eedi_score,
                    trainer_notes, submitted_at, locked_at, created_at
             FROM eedi_evaluations
             WHERE participant_user_id = $1
+              AND semester = $2
               AND evaluation_state IN ('LOCKED', 'SUBMITTED', 'REVISED')
             ORDER BY version_number DESC, submitted_at DESC NULLS LAST, created_at DESC
             """,
             s_uuid,
+            semester,
         )
 
         latest_eval = dict(submitted_evals[0]) if submitted_evals else None
@@ -98,7 +118,9 @@ async def get_student_own_eedi_performance(ctx: ScopeContext) -> dict[str, Any]:
                    parameter_code, raw_score, score_source, scored_at
             FROM eedi_score_ledger
             WHERE participant_user_id = $1 AND semester = $2
-            ORDER BY parameter_code, scored_at DESC
+            ORDER BY parameter_code,
+                     CASE UPPER(score_source) WHEN 'MANUAL' THEN 1 WHEN 'AUTOMATIC' THEN 2 ELSE 3 END,
+                     scored_at DESC
             """,
             s_uuid, semester,
         )
@@ -146,6 +168,9 @@ async def get_student_own_eedi_performance(ctx: ScopeContext) -> dict[str, Any]:
                 src = str(led.get("score_source") or "AUTOMATIC").upper()
                 val = float(led["raw_score"])
                 ev_dt = led["scored_at"].isoformat() if led.get("scored_at") else None
+            elif code in excel_param_map:
+                src = "EXCEL_IMPORT"
+                val, ev_dt = excel_param_map[code]
             else:
                 src = "MISSING_EVIDENCE"
                 val = None
@@ -294,7 +319,12 @@ async def get_student_own_eedi_performance(ctx: ScopeContext) -> dict[str, Any]:
                 "excelImportCount": excel_cnt,
                 "missingEvidenceCount": missing_cnt,
             },
-            "trainerFeedback": latest_eval["trainer_notes"] if latest_eval else None,
+            "trainerFeedback": (
+                latest_eval["trainer_notes"]
+                if latest_eval and latest_eval.get("trainer_notes")
+                else (excel_baseline.get("trainer_feedback") if excel_baseline else None)
+            ),
+            "excelBaseline": excel_baseline,
             "pillars": list(pillars_out.values()),
             "history": history,
             "parameterChanges": param_changes,

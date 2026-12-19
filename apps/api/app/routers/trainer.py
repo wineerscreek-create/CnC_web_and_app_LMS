@@ -30,7 +30,7 @@ from app.authz.guards import (
 )
 from app.authz.roles import Role
 from app.core.config import settings
-from app.core.errors import BusinessRuleViolation, Conflict, NotFound, ValidationError
+from app.core.errors import BusinessRuleViolation, Conflict, NotFound, ScopeForbidden, ValidationError
 from app.db.mongo import as_utc, get_db, is_inmemory, serialize
 from app.repositories.collections import (
     AiScoreRepo,
@@ -1907,6 +1907,8 @@ async def evaluation_detail(evaluation_id: str, ctx: ScopeContext = TrainerCtx) 
             """, ev_uuid)
             if not row:
                 raise NotFound("Evaluation not found")
+            if ctx.role != Role.SUPER_ADMIN:
+                await require_student_in_scope(ctx, str(row["participant_user_id"]))
 
             p_rows = await conn.fetch("""
                 SELECT parameter_code, score, max_score, weight
@@ -2414,9 +2416,11 @@ async def override_ai_score(
         )
 
         async with get_pg_connection() as conn:
-            session = await conn.fetchrow("SELECT id, metrics, overall_score FROM practice_sessions WHERE id = $1", s_uuid)
+            session = await conn.fetchrow("SELECT id, participant_user_id, metrics, overall_score FROM practice_sessions WHERE id = $1", s_uuid)
             if not session:
                 raise NotFound("Practice session not found")
+            if ctx.role != Role.SUPER_ADMIN:
+                await require_student_in_scope(ctx, str(session["participant_user_id"]))
 
             metrics = session["metrics"] or {}
             if isinstance(metrics, str):
@@ -3190,15 +3194,58 @@ async def export_individual_assessment_report_excel(
         )
         if not quiz:
             raise NotFound("Assessment not found.")
+        if ctx.role == Role.TRAINER:
+            t_uuid = _safe_uuid(ctx.user_id)
+            inst_uuid = _safe_uuid(ctx.college_id)
+            allowed = await conn.fetchval(
+                """
+                SELECT 1 FROM quizzes q
+                WHERE q.id = $1
+                  AND ($3::uuid IS NULL OR q.institution_id = $3)
+                  AND (
+                      q.creator_trainer_id = $2
+                      OR EXISTS (
+                          SELECT 1 FROM batch_trainers bt
+                          WHERE bt.trainer_user_id = $2 AND bt.status = 'ACTIVE'
+                            AND (
+                                bt.batch_id = q.batch_id
+                                OR EXISTS (
+                                    SELECT 1 FROM quiz_batch_assignments qba
+                                    WHERE qba.quiz_id = q.id AND qba.batch_id = bt.batch_id
+                                )
+                            )
+                      )
+                  )
+                LIMIT 1
+                """,
+                quiz_uuid,
+                t_uuid,
+                inst_uuid,
+            )
+            if not allowed:
+                raise ScopeForbidden("You are not authorized to view offline readiness for this assessment.")
 
         if ctx.role == Role.TRAINER:
             t_uuid = _safe_uuid(ctx.user_id)
             trainer_assigned = await conn.fetchval(
                 """
                 SELECT 1 FROM quizzes q
-                WHERE q.id = $1 AND (
-                    q.creator_trainer_id = $2 OR q.institution_id = $3 OR q.batch_id IS NOT NULL
-                )
+                WHERE q.id = $1
+                  AND ($3::uuid IS NULL OR q.institution_id = $3)
+                  AND (
+                      q.creator_trainer_id = $2
+                      OR EXISTS (
+                          SELECT 1 FROM batch_trainers bt
+                          WHERE bt.trainer_user_id = $2 AND bt.status = 'ACTIVE'
+                            AND (
+                                bt.batch_id = q.batch_id
+                                OR EXISTS (
+                                    SELECT 1 FROM quiz_batch_assignments qba
+                                    WHERE qba.quiz_id = q.id AND qba.batch_id = bt.batch_id
+                                )
+                            )
+                      )
+                  )
                 LIMIT 1
                 """,
                 q_uuid,
@@ -3365,6 +3412,36 @@ async def get_trainer_assessment_offline_readiness(
         )
         if not quiz:
             raise NotFound("Assessment not found.")
+        if ctx.role == Role.TRAINER:
+            t_uuid = _safe_uuid(ctx.user_id)
+            inst_uuid = _safe_uuid(ctx.college_id)
+            allowed = await conn.fetchval(
+                """
+                SELECT 1 FROM quizzes q
+                WHERE q.id = $1
+                  AND ($3::uuid IS NULL OR q.institution_id = $3)
+                  AND (
+                      q.creator_trainer_id = $2
+                      OR EXISTS (
+                          SELECT 1 FROM batch_trainers bt
+                          WHERE bt.trainer_user_id = $2 AND bt.status = 'ACTIVE'
+                            AND (
+                                bt.batch_id = q.batch_id
+                                OR EXISTS (
+                                    SELECT 1 FROM quiz_batch_assignments qba
+                                    WHERE qba.quiz_id = q.id AND qba.batch_id = bt.batch_id
+                                )
+                            )
+                      )
+                  )
+                LIMIT 1
+                """,
+                quiz_uuid,
+                t_uuid,
+                inst_uuid,
+            )
+            if not allowed:
+                raise ScopeForbidden("You are not authorized to view offline readiness for this assessment.")
 
         packages = await conn.fetch(
             """
@@ -3877,6 +3954,26 @@ async def update_assignment(
         import uuid as _uuid
         a_uuid = _uuid.UUID(assignment_id)
         async with get_pg_connection() as conn:
+            if ctx.role == Role.TRAINER:
+                t_uuid = _uuid.UUID(str(ctx.user_id))
+                allowed = await conn.fetchval(
+                    """
+                    SELECT 1 FROM assignments a
+                    WHERE a.id = $1
+                      AND (
+                          a.trainer_user_id = $2
+                          OR EXISTS (
+                              SELECT 1 FROM batch_trainers bt
+                              WHERE bt.batch_id = a.batch_id AND bt.trainer_user_id = $2 AND bt.status = 'ACTIVE'
+                          )
+                      )
+                    LIMIT 1
+                    """,
+                    a_uuid,
+                    t_uuid,
+                )
+                if not allowed:
+                    raise ScopeForbidden("You are not authorized to modify this assignment.")
             set_parts = []
             params = [a_uuid]
             for k, v in updates.items():
@@ -4203,6 +4300,14 @@ async def resolve_alert(
         a_uuid = _uuid.UUID(str(alert_id))
         t_uuid = _uuid.UUID(str(ctx.user_id))
         async with get_pg_connection() as conn:
+            alert_row = await conn.fetchrow("SELECT id, student_user_id, institution_id FROM weak_student_alerts WHERE id = $1", a_uuid)
+            if not alert_row:
+                raise NotFound("Alert not found")
+            if ctx.role != Role.SUPER_ADMIN:
+                if alert_row["student_user_id"]:
+                    await require_student_in_scope(ctx, str(alert_row["student_user_id"]))
+                elif ctx.college_id and str(alert_row["institution_id"]) != str(ctx.college_id):
+                    raise ScopeForbidden("Access denied to this alert.")
             await conn.execute("""
                 UPDATE weak_student_alerts
                 SET resolved_at = $2,
@@ -4471,6 +4576,85 @@ async def trainer_create_ebook(
     if not title.strip():
         raise ValidationError("Title is required.")
 
+    if settings.USE_POSTGRES:
+        from app.db.postgres import get_pg_connection
+        import uuid as _uuid
+
+        eb_uuid = _uuid.uuid4()
+        str_id = str(eb_uuid)
+        storage = get_storage()
+        page_count = 100
+        file_size = 5 * 1024 * 1024
+        pdf_key = Keys.ebook_file(str_id, f"{slugify(title)}.pdf")
+        cover_key = None
+
+        if file and file.filename:
+            pdf_bytes = await file.read()
+            page_count, file_size = validate_pdf_bytes(pdf_bytes)
+            await storage.put(pdf_key, pdf_bytes, "application/pdf")
+
+            if cover and cover.size and cover.size > 0:
+                c_bytes = await cover.read()
+                cover_key = Keys.ebook_cover(str_id, "cover.jpg")
+                await storage.put(cover_key, c_bytes, "image/jpeg")
+            else:
+                extracted = extract_cover_from_pdf(pdf_bytes)
+                if extracted:
+                    cover_key = Keys.ebook_cover(str_id, "cover.jpg")
+                    await storage.put(cover_key, extracted, "image/jpeg")
+        else:
+            pdf_key = Keys.ebook_file("default", "book.pdf")
+
+        tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
+        c_uuid = None
+        if courseId:
+            try:
+                c_uuid = _uuid.UUID(str(courseId))
+            except Exception:
+                c_uuid = None
+        inst_uuid = _uuid.UUID(str(ctx.college_id)) if ctx.college_id else None
+        uploader_uuid = _uuid.UUID(str(ctx.user_id)) if ctx.user_id else None
+        slug_val = f"{slugify(title)}-{str_id[-6:]}"
+        short_desc = description.strip()[:140] + ("..." if len(description.strip()) > 140 else "")
+
+        async with get_pg_connection() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO ebooks (
+                    id, slug, institution_id, uploaded_by, author, title, description,
+                    short_description, category, course_id, cover_key, file_key,
+                    file_size_bytes, page_count, tags, status, published, visibility,
+                    created_at, updated_at
+                )
+                VALUES (
+                    $1, $2, $3, $4, $5, $6, $7,
+                    $8, $9, $10, $11, $12,
+                    $13, $14, $15, 'DRAFT', FALSE, $16,
+                    NOW(), NOW()
+                )
+                RETURNING id, slug, title, author, category, status, published, created_at
+                """,
+                eb_uuid, slug_val, inst_uuid, uploader_uuid,
+                author.strip() or ctx.name or "Faculty",
+                title.strip(), description.strip(), short_desc,
+                category.strip() or "General", c_uuid, cover_key, pdf_key,
+                file_size, page_count, tag_list, visibility,
+            )
+        return {
+            "success": True,
+            "data": {
+                "id": str(row["id"]),
+                "slug": row["slug"],
+                "title": row["title"],
+                "author": row["author"],
+                "category": row["category"],
+                "status": row["status"],
+                "published": row["published"],
+                "createdAt": row["created_at"].isoformat() if row["created_at"] else None,
+            },
+            "message": "eBook created successfully as Draft.",
+        }
+
     course_id = ObjectId(courseId) if courseId else None
     course = await get_db().courses.find_one({"_id": course_id}) if course_id else None
 
@@ -4546,6 +4730,39 @@ async def trainer_request_publish(
     payload: dict[str, Any],
     ctx: ScopeContext = TrainerCtx,
 ) -> dict[str, Any]:
+    if settings.USE_POSTGRES:
+        from app.db.postgres import get_pg_connection
+        import uuid as _uuid
+        try:
+            e_uuid = _uuid.UUID(str(ebook_id))
+            u_uuid = _uuid.UUID(str(ctx.user_id))
+        except Exception:
+            raise NotFound("eBook not found.")
+        message = str(payload.get("message", "")).strip()
+        async with get_pg_connection() as conn:
+            book = await conn.fetchrow(
+                "SELECT id, title FROM ebooks WHERE id = $1 AND uploaded_by = $2 AND deleted_at IS NULL",
+                e_uuid, u_uuid,
+            )
+            if not book:
+                raise NotFound("eBook not found.")
+            await conn.execute(
+                "UPDATE ebooks SET status = 'PENDING_REVIEW', updated_at = NOW() WHERE id = $1",
+                e_uuid,
+            )
+            inst_uuid = _uuid.UUID(str(ctx.college_id)) if ctx.college_id else None
+            await conn.execute(
+                """
+                INSERT INTO ebook_publish_requests (
+                    id, ebook_id, requested_by, requester_name, requester_role,
+                    institution_id, request_message, status, created_at, updated_at
+                )
+                VALUES ($1, $2, $3, $4, 'TRAINER', $5, $6, 'PENDING', NOW(), NOW())
+                """,
+                _uuid.uuid4(), e_uuid, u_uuid, ctx.name or "Trainer", inst_uuid, message,
+            )
+        return {"success": True, "message": "eBook publication requested for Super Admin review."}
+
     db = get_db()
     oid = ObjectId(ebook_id)
     book = await db.ebooks.find_one({"_id": oid, "uploadedBy": ctx.user_id, "deletedAt": None})
@@ -4578,6 +4795,61 @@ async def trainer_request_publish(
 
 @router.get("/ebooks/{ebook_id}")
 async def trainer_get_ebook(ebook_id: str, ctx: ScopeContext = TrainerCtx) -> dict[str, Any]:
+    if settings.USE_POSTGRES:
+        from app.db.postgres import get_pg_connection
+        import uuid as _uuid
+        try:
+            e_uuid = _uuid.UUID(str(ebook_id))
+        except Exception:
+            raise NotFound("E-Book not found.")
+        async with get_pg_connection() as conn:
+            book = await conn.fetchrow(
+                """
+                SELECT e.id, e.title, e.author, e.description, e.category, e.cover_image, e.cover_key,
+                       e.file_url, e.file_key, e.page_count, e.published, e.reads_count, e.tags,
+                       e.uploaded_by, co.title AS course_title
+                FROM ebooks e
+                LEFT JOIN courses co ON e.course_id = co.id
+                WHERE e.id = $1 AND e.deleted_at IS NULL
+                """,
+                e_uuid,
+            )
+        if not book:
+            raise NotFound("E-Book not found.")
+        if str(book["uploaded_by"]) != str(ctx.user_id) and not book["published"] and not ctx.is_platform_wide:
+            raise ScopeForbidden("You cannot view another trainer's draft e-book.")
+        cover_url = book["cover_image"]
+        if not cover_url and book["cover_key"]:
+            try:
+                cover_url = await signed_url(book["cover_key"], ttl=3600)
+            except Exception:
+                cover_url = None
+        file_url = book["file_url"]
+        if not file_url and book["file_key"]:
+            try:
+                file_url = await signed_url(book["file_key"], ttl=3600)
+            except Exception:
+                file_url = None
+        return {
+            "success": True,
+            "data": {
+                "id": str(book["id"]),
+                "title": book["title"],
+                "author": book["author"],
+                "description": book["description"],
+                "category": book["category"],
+                "coverUrl": cover_url,
+                "fileUrl": file_url,
+                "pageCount": book["page_count"] or 100,
+                "courseTitle": book["course_title"],
+                "published": bool(book["published"]),
+                "readsCount": book["reads_count"] or 0,
+                "completionsCount": 0,
+                "tags": list(book["tags"] or []),
+                "isOwner": str(book["uploaded_by"]) == str(ctx.user_id) if book["uploaded_by"] else False,
+            },
+        }
+
     if not ObjectId.is_valid(ebook_id):
         raise NotFound("E-Book not found.")
     oid = ObjectId(ebook_id)
@@ -4616,6 +4888,44 @@ async def trainer_get_ebook(ebook_id: str, ctx: ScopeContext = TrainerCtx) -> di
 
 @router.patch("/ebooks/{ebook_id}")
 async def trainer_update_ebook(ebook_id: str, payload: dict[str, Any], ctx: ScopeContext = TrainerCtx) -> dict[str, Any]:
+    if settings.USE_POSTGRES:
+        from app.db.postgres import get_pg_connection
+        import uuid as _uuid
+        try:
+            e_uuid = _uuid.UUID(str(ebook_id))
+        except Exception:
+            raise NotFound("E-Book not found.")
+        async with get_pg_connection() as conn:
+            book = await conn.fetchrow(
+                "SELECT id, uploaded_by FROM ebooks WHERE id = $1 AND deleted_at IS NULL",
+                e_uuid,
+            )
+            if not book:
+                raise NotFound("E-Book not found.")
+            if str(book["uploaded_by"]) != str(ctx.user_id) and not ctx.is_platform_wide:
+                raise ScopeForbidden("You cannot edit another trainer's e-book.")
+            await conn.execute(
+                """
+                UPDATE ebooks
+                SET title = COALESCE($2, title),
+                    author = COALESCE($3, author),
+                    description = COALESCE($4, description),
+                    category = COALESCE($5, category),
+                    published = COALESCE($6, published),
+                    tags = COALESCE($7, tags),
+                    updated_at = NOW()
+                WHERE id = $1
+                """,
+                e_uuid,
+                payload.get("title"),
+                payload.get("author"),
+                payload.get("description"),
+                payload.get("category"),
+                payload.get("published") if isinstance(payload.get("published"), bool) else None,
+                payload.get("tags") if isinstance(payload.get("tags"), list) else None,
+            )
+        return {"success": True, "message": "E-Book updated"}
+
     oid = ObjectId(ebook_id)
     book = await get_db().ebooks.find_one({"_id": oid})
     if not book:
@@ -4634,6 +4944,28 @@ async def trainer_update_ebook(ebook_id: str, payload: dict[str, Any], ctx: Scop
 
 @router.delete("/ebooks/{ebook_id}")
 async def trainer_delete_ebook(ebook_id: str, ctx: ScopeContext = TrainerCtx) -> dict[str, Any]:
+    if settings.USE_POSTGRES:
+        from app.db.postgres import get_pg_connection
+        import uuid as _uuid
+        try:
+            e_uuid = _uuid.UUID(str(ebook_id))
+        except Exception:
+            raise NotFound("E-Book not found.")
+        async with get_pg_connection() as conn:
+            book = await conn.fetchrow(
+                "SELECT id, uploaded_by FROM ebooks WHERE id = $1 AND deleted_at IS NULL",
+                e_uuid,
+            )
+            if not book:
+                raise NotFound("E-Book not found.")
+            if str(book["uploaded_by"]) != str(ctx.user_id) and not ctx.is_platform_wide:
+                raise ScopeForbidden("You cannot delete another trainer's e-book.")
+            await conn.execute(
+                "UPDATE ebooks SET deleted_at = NOW(), published = FALSE, updated_at = NOW() WHERE id = $1",
+                e_uuid,
+            )
+        return {"success": True, "message": "E-Book archived"}
+
     oid = ObjectId(ebook_id)
     book = await get_db().ebooks.find_one({"_id": oid})
     if not book:

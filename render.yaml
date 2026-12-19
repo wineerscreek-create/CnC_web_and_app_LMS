@@ -31,14 +31,16 @@ services:
         value: "true"
       - key: EMAIL_PROVIDER
         value: nodemailer
-      # Runtime least-privilege role (cnc_lms_app) configured via Render env
+      # Runtime least-privilege Neon role (cnc_lms_app) configured via Render Dashboard
+      # Must target ep-summer-heart-arzkzbsw.c-4.us-west-2.aws.neon.tech / cnc with sslmode=require
       - key: DATABASE_URL
         sync: false
-      # Schema-owner role from Render PostgreSQL for migrations
+      # Schema-owner Neon role (cnc_lms_migrator) configured via Render Dashboard
+      # Must target the SAME Neon host and database (cnc) as DATABASE_URL
       - key: MIGRATION_DATABASE_URL
-        fromDatabase:
-          name: cnc-postgres
-          property: connectionString
+        sync: false
+      - key: RUN_MIGRATIONS_ON_STARTUP
+        value: "false" # Keep false until Neon migrations 048/049 are manually approved and verified
 
       # Redis Cache / Queue
       - key: REDIS_URL
@@ -72,15 +74,38 @@ services:
         sync: false
       - key: AWS_SECRET_ACCESS_KEY
         sync: false
+      - key: S3_ENDPOINT_URL
+        sync: false
+      # AI & Speech-to-Text (set keys in Render Dashboard; never commit values)
+      - key: AI_PROVIDER
+        value: gemini
+      - key: AI_MODEL
+        value: gemini-3.5-flash
+      - key: AI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: STT_PROVIDER
+        value: groq
+      - key: STT_MODEL
+        value: whisper-large-v3-turbo
+      - key: STT_API_KEY
+        sync: false
       # Cross-origin & Public URL
       - key: CORS_ORIGINS
         sync: false
       - key: PUBLIC_WEB_URL
         sync: false
-      # Inline worker fallback if dedicated worker service is omitted
+      # Inline worker fallback disabled; dedicated cnc-worker processes jobs
+      - key: QUEUE_NAME
+        value: eedi:jobs
       - key: QUEUE_EAGER
         value: "false"
       # Node.js Mailjet email microservice
+      - key: EMAIL_FROM
+        sync: false
       - key: EMAIL_SERVICE_URL
         fromService:
           type: web
@@ -112,6 +137,8 @@ services:
           type: web
           name: cnc-api
           property: host
+      - key: NEXT_PUBLIC_APP_URL
+        sync: false
 
   # ============================================================================
   # 3. Dedicated Background Queue Worker
@@ -139,20 +166,26 @@ services:
         value: "true"
       - key: EMAIL_VERIFICATION_ENABLED
         value: "true"
-      # Runtime least-privilege role (cnc_lms_app) configured via Render env
+      # Runtime least-privilege Neon role (cnc_lms_app) configured via Render Dashboard
+      # Must target ep-summer-heart-arzkzbsw.c-4.us-west-2.aws.neon.tech / cnc with sslmode=require
       - key: DATABASE_URL
         sync: false
-      # Schema-owner role from Render PostgreSQL for migrations
+      # Schema-owner Neon role (cnc_lms_migrator) configured via Render Dashboard
+      # Must target the SAME Neon host and database (cnc) as DATABASE_URL
       - key: MIGRATION_DATABASE_URL
-        fromDatabase:
-          name: cnc-postgres
-          property: connectionString
+        sync: false
+      - key: RUN_MIGRATIONS_ON_STARTUP
+        value: "false" # Keep false until Neon migrations 048/049 are manually approved and verified
 
       - key: REDIS_URL
         fromService:
           type: redis
           name: cnc-redis
           property: connectionString
+      - key: QUEUE_NAME
+        value: eedi:jobs
+      - key: QUEUE_EAGER
+        value: "false"
       - key: JWT_SECRET
         sync: false
       - key: STORAGE_DRIVER
@@ -165,6 +198,41 @@ services:
         sync: false
       - key: AWS_SECRET_ACCESS_KEY
         sync: false
+      - key: S3_ENDPOINT_URL
+        sync: false
+      # AI & Speech-to-Text (set keys in Render Dashboard; never commit values)
+      - key: AI_PROVIDER
+        value: gemini
+      - key: AI_MODEL
+        value: gemini-3.5-flash
+      - key: AI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: STT_PROVIDER
+        value: groq
+      - key: STT_MODEL
+        value: whisper-large-v3-turbo
+      - key: STT_API_KEY
+        sync: false
+      # Email microservice & public links for async jobs
+      - key: EMAIL_PROVIDER
+        value: nodemailer
+      - key: EMAIL_FROM
+        sync: false
+      - key: PUBLIC_WEB_URL
+        sync: false
+      - key: EMAIL_SERVICE_URL
+        fromService:
+          type: web
+          name: cnc-email-service
+          property: host
+      - key: EMAIL_SERVICE_API_KEY
+        sync: false
+      - key: EMAIL_SERVICE_TIMEOUT_SECONDS
+        value: "10"
 
   # ============================================================================
   # 4. Node.js Mailjet Email Microservice
@@ -196,12 +264,19 @@ services:
       - key: EMAIL_DRY_RUN
         value: "false"
 
-# ==============================================================================
-# Managed PostgreSQL Database
-# ==============================================================================
-databases:
-  - name: cnc-postgres
-    databaseName: cnc
-    user: cnc_user
+  # ============================================================================
+  # 5. Managed Redis Service (Sessions, OTP, Rate Limits, Cache & Job Queue)
+  # ============================================================================
+  - type: redis
+    name: cnc-redis
     plan: starter
-    ipAllowList: [] # Allows access from all Render services within the account
+    maxmemoryPolicy: noeviction # Never evict active sessions, OTPs, or queued jobs
+    ipAllowList: [] # Internal Render network access only
+
+# ==============================================================================
+# Production Database Note
+# ==============================================================================
+# Neon PostgreSQL (database: cnc, host: ep-summer-heart-arzkzbsw.c-4.us-west-2.aws.neon.tech)
+# is the ONLY production database. Do NOT provision a Render PostgreSQL database here.
+# Both DATABASE_URL (cnc_lms_app) and MIGRATION_DATABASE_URL (cnc_lms_migrator) must be
+# set manually in the Render Dashboard with sslmode=require&channel_binding=require.

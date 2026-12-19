@@ -659,47 +659,367 @@ class StatsRepository:
 
     @staticmethod
     async def get_student_dashboard_data(student_user_id: UUID | str) -> dict[str, Any]:
-        """Participant / Student dashboard data from PostgreSQL."""
+        """Participant / Student dashboard data from PostgreSQL (zero fake numbers)."""
+        from datetime import timedelta
+        from app.repositories.excel_assessment_repo import (
+            build_excel_attendance_summary,
+            get_student_latest_excel_assessment,
+            map_excel_to_eedi_parameters,
+        )
+        from app.services.eedi_performance_service import EediPerformanceService
+
         student_uuid = UUID(str(student_user_id))
+        now_utc = datetime.now(timezone.utc)
+        week_ago = now_utc - timedelta(days=7)
+        week_ahead = now_utc + timedelta(days=7)
+
         async with get_pg_connection() as conn:
-            user = await conn.fetchrow("""
-                SELECT u.id, u.name, u.email, sp.roll_number, d.name as department_name, b.name as batch_name
+            user = await conn.fetchrow(
+                """
+                SELECT u.id, u.name, u.email,
+                       COALESCE(sp.institution_id, u.institution_id) AS institution_id,
+                       sp.roll_number,
+                       COALESCE(sp.batch_id, enr.batch_id) AS batch_id,
+                       COALESCE(sp.current_semester, enr.current_period, b.semester, 3) AS current_semester,
+                       d.name AS department_name,
+                       b.name AS batch_name
                 FROM users u
                 LEFT JOIN student_profiles sp ON sp.user_id = u.id
-                LEFT JOIN departments d ON d.id = u.department_id
-                LEFT JOIN enrollments e ON e.participant_user_id = u.id
-                LEFT JOIN batches b ON b.id = e.batch_id
+                LEFT JOIN departments d ON d.id = COALESCE(sp.department_id, u.department_id)
+                LEFT JOIN LATERAL (
+                    SELECT e.batch_id, e.current_period
+                    FROM enrollments e
+                    WHERE e.participant_user_id = u.id
+                    ORDER BY e.current_period DESC NULLS LAST, e.updated_at DESC
+                    LIMIT 1
+                ) enr ON TRUE
+                LEFT JOIN batches b ON b.id = COALESCE(sp.batch_id, enr.batch_id)
                 WHERE u.id = $1
-            """, student_uuid)
+                """,
+                student_uuid,
+            )
 
-            enrolled = await conn.fetch("""
-                SELECT e.id as enrollment_id, e.current_semester, e.enrollment_status, e.access_status, e.access_end_date,
-                       c.id as course_id, c.title as course_title, c.slug as course_slug, c.delivery_mode
+            batch_id = user["batch_id"] if user else None
+            inst_id = user["institution_id"] if user else None
+            current_sem = int(user["current_semester"] or 3) if user else 3
+
+            enrolled = await conn.fetch(
+                """
+                SELECT e.id AS enrollment_id, e.current_period AS current_semester,
+                       e.enrollment_status, e.access_status, e.access_end_date,
+                       c.id AS course_id, c.title AS course_title, c.slug AS course_slug, c.delivery_mode
                 FROM enrollments e
                 JOIN courses c ON c.id = e.course_id
                 WHERE e.participant_user_id = $1
-                ORDER BY e.created_at DESC
-            """, student_uuid)
+                ORDER BY e.current_period DESC NULLS LAST, e.created_at DESC
+                """,
+                student_uuid,
+            )
 
-            latest_eval = await conn.fetchrow("""
-                SELECT eedi_score, employment_score, submitted_at
+            # --- 1. Readiness & EEDI (EediPerformanceService + Phase B ledger + Excel fallback) ---
+            registry = await EediPerformanceService.get_registered_parameters(conn)
+            latest_eval = await conn.fetchrow(
+                """
+                SELECT id, eedi_score, employment_score, evaluation_state, submitted_at
                 FROM eedi_evaluations
-                WHERE participant_user_id = $1 AND status = 'COMPLETED'
-                ORDER BY submitted_at DESC
+                WHERE participant_user_id = $1 AND semester = $2
+                  AND evaluation_state IN ('LOCKED', 'SUBMITTED', 'REVISED')
+                ORDER BY version_number DESC, submitted_at DESC NULLS LAST
                 LIMIT 1
-            """, student_uuid)
+                """,
+                student_uuid,
+                current_sem,
+            )
+            ep_map: dict[str, dict[str, Any]] = {}
+            if latest_eval:
+                for ep in await conn.fetch(
+                    "SELECT parameter_code, score, score_source FROM evaluation_parameter_scores WHERE evaluation_id = $1",
+                    latest_eval["id"],
+                ):
+                    ep_map[ep["parameter_code"]] = dict(ep)
 
-            att_row = await conn.fetchrow("""
-                SELECT COUNT(*) as total, COUNT(CASE WHEN status = 'PRESENT' THEN 1 END) as attended
+            ledger_rows = await conn.fetch(
+                """
+                SELECT DISTINCT ON (parameter_code)
+                       parameter_code, raw_score, score_source
+                FROM eedi_score_ledger
+                WHERE participant_user_id = $1 AND semester = $2
+                ORDER BY parameter_code,
+                         CASE UPPER(score_source) WHEN 'MANUAL' THEN 1 WHEN 'AUTOMATIC' THEN 2 ELSE 3 END,
+                         scored_at DESC
+                """,
+                student_uuid,
+                current_sem,
+            )
+            ledger_map = {r["parameter_code"]: dict(r) for r in ledger_rows}
+
+            excel_row = await get_student_latest_excel_assessment(conn, student_uuid, preferred_semester=current_sem, strict_semester=True)
+            excel_param_map = map_excel_to_eedi_parameters(excel_row)
+
+            populated: dict[str, float] = {}
+            manual_pcts: list[float] = []
+            auto_pcts: list[float] = []
+            for code, defn in registry.items():
+                max_sc = max(1, int(defn["max_score"] or 5))
+                if code in ep_map:
+                    sc = float(ep_map[code]["score"])
+                    src = str(ep_map[code].get("score_source") or "MANUAL").upper()
+                elif code in ledger_map:
+                    sc = float(ledger_map[code]["raw_score"])
+                    src = str(ledger_map[code].get("score_source") or "AUTOMATIC").upper()
+                elif code in excel_param_map:
+                    sc = float(excel_param_map[code][0])
+                    src = "EXCEL_IMPORT"
+                else:
+                    continue
+                populated[code] = sc
+                pct_val = round((sc / max_sc) * 100.0, 1)
+                if src == "MANUAL":
+                    manual_pcts.append(pct_val)
+                elif src == "AUTOMATIC":
+                    auto_pcts.append(pct_val)
+
+            _, overall_calc, _ = EediPerformanceService.compute_pillar_and_overall(populated, registry)
+            eedi_score = (
+                float(latest_eval["eedi_score"])
+                if latest_eval and latest_eval["eedi_score"] is not None
+                else overall_calc
+            )
+            trainer_comp = round(sum(manual_pcts) / len(manual_pcts), 1) if manual_pcts else None
+            ai_comp = round(sum(auto_pcts) / len(auto_pcts), 1) if auto_pcts else None
+
+            # Genuine pending trainer evaluations for current semester (DRAFT/PENDING/REVISION_REQUESTED only)
+            pending_evals_cnt = await conn.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM eedi_evaluations
+                WHERE participant_user_id = $1
+                  AND semester = $2
+                  AND evaluation_state IN ('DRAFT', 'PENDING', 'REVISION_REQUESTED')
+                """,
+                student_uuid,
+                current_sem,
+            ) or 0
+
+            # --- 2. Attendance (Live records + Sem-3 Excel baseline fallback) ---
+            att_row = await conn.fetchrow(
+                """
+                SELECT COUNT(*) AS total,
+                       COUNT(CASE WHEN UPPER(status::text) = 'PRESENT' THEN 1 END) AS attended
                 FROM attendance_records
                 WHERE participant_user_id = $1
-            """, student_uuid)
-            tot_att = att_row["total"] if att_row else 0
-            att_cnt = att_row["attended"] if att_row else 0
+                """,
+                student_uuid,
+            )
+            tot_att = int(att_row["total"] or 0) if att_row else 0
+            att_cnt = int(att_row["attended"] or 0) if att_row else 0
             att_pct = round((att_cnt / tot_att) * 100.0, 1) if tot_att > 0 else None
+            if tot_att == 0:
+                excel_att = build_excel_attendance_summary(excel_row)
+                if excel_att is not None:
+                    tot_att = excel_att["totalSessions"]
+                    att_cnt = int(round(excel_att["attendedSessions"])) if excel_att["attendedSessions"] is not None else 0
+                    att_pct = excel_att["percent"]
+
+            # --- 3. Pending Assignments ---
+            pending_assignments = 0
+            if batch_id:
+                pending_assignments = await conn.fetchval(
+                    """
+                    SELECT COUNT(*)
+                    FROM assignments a
+                    WHERE a.batch_id = $1
+                      AND UPPER(COALESCE(a.status, 'ACTIVE')) = 'ACTIVE'
+                      AND (a.due_at >= NOW() OR a.due_at IS NULL)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM assignment_submissions s
+                          WHERE s.assignment_id = a.id AND s.student_user_id = $2
+                      )
+                    """,
+                    batch_id,
+                    student_uuid,
+                ) or 0
+
+            # --- 4. Learning Hours (last 7 days from game_attempts + practice_sessions) ---
+            game_secs = await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(duration_seconds), 0)
+                FROM game_attempts
+                WHERE participant_user_id = $1 AND started_at >= $2
+                """,
+                student_uuid,
+                week_ago,
+            ) or 0
+            practice_secs = await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(LEAST(7200, GREATEST(0, EXTRACT(EPOCH FROM (completed_at - created_at))))), 0)
+                FROM practice_sessions
+                WHERE participant_user_id = $1 AND completed_at IS NOT NULL AND completed_at >= $2
+                """,
+                student_uuid,
+                week_ago,
+            ) or 0
+            learning_hours_week = round((float(game_secs) + float(practice_secs)) / 3600.0, 2)
+
+            # --- 5. Game Summary & Streak ---
+            game_stats = await conn.fetchrow(
+                """
+                SELECT COUNT(*) AS total_attempts,
+                       COUNT(*) FILTER (WHERE status = 'COMPLETED') AS completed_count,
+                       COUNT(*) FILTER (WHERE status = 'IN_PROGRESS') AS in_progress_count,
+                       COUNT(*) FILTER (WHERE status = 'COMPLETED' AND raw_score = 0) AS zero_score_count,
+                       COUNT(*) FILTER (WHERE status = 'COMPLETED' AND raw_score > 0) AS positive_score_count
+                FROM game_attempts
+                WHERE participant_user_id = $1
+                """,
+                student_uuid,
+            )
+            published_games_cnt = await conn.fetchval("SELECT COUNT(*) FROM games WHERE status = 'PUBLISHED'") or 0
+            active_date_rows = await conn.fetch(
+                """
+                SELECT DISTINCT d FROM (
+                    SELECT DATE(started_at AT TIME ZONE 'UTC') AS d FROM game_attempts WHERE participant_user_id = $1 AND started_at >= NOW() - INTERVAL '60 days'
+                    UNION
+                    SELECT DATE(created_at AT TIME ZONE 'UTC') AS d FROM practice_sessions WHERE participant_user_id = $1 AND created_at >= NOW() - INTERVAL '60 days'
+                    UNION
+                    SELECT DATE(created_at AT TIME ZONE 'UTC') AS d FROM quiz_attempts WHERE student_user_id = $1 AND created_at >= NOW() - INTERVAL '60 days'
+                ) active_dates
+                ORDER BY d DESC
+                """,
+                student_uuid,
+            )
+            active_dates_set = {r["d"] for r in active_date_rows if r["d"] is not None}
+            today_utc = now_utc.date()
+            cursor_date = today_utc if today_utc in active_dates_set else (today_utc - timedelta(days=1))
+            active_days = 0
+            while cursor_date in active_dates_set:
+                active_days += 1
+                cursor_date -= timedelta(days=1)
+
+            # --- 6. Next Live Session & Week at a Glance ---
+            live_rows = await conn.fetch(
+                """
+                SELECT lc.id, lc.title, lc.starts_at, lc.ends_at, u_t.name AS trainer_name
+                FROM live_classes lc
+                LEFT JOIN users u_t ON u_t.id = lc.trainer_user_id
+                WHERE lc.deleted_at IS NULL
+                  AND (lc.batch_id = $1 OR (lc.batch_id IS NULL AND lc.institution_id = $2))
+                  AND lc.starts_at >= $3 AND lc.starts_at <= $4
+                  AND UPPER(COALESCE(lc.status, 'SCHEDULED')) NOT IN ('CANCELLED', 'COMPLETED')
+                ORDER BY lc.starts_at ASC
+                LIMIT 10
+                """,
+                batch_id,
+                inst_id,
+                now_utc,
+                week_ahead,
+            )
+            upcoming_live = None
+            if live_rows:
+                first_lc = live_rows[0]
+                mins_until = max(0, int((first_lc["starts_at"] - now_utc).total_seconds() // 60))
+                starts_in = f"In {mins_until} mins" if mins_until < 60 else f"In {mins_until // 60}h"
+                upcoming_live = {
+                    "id": str(first_lc["id"]),
+                    "title": first_lc["title"],
+                    "trainerName": first_lc["trainer_name"] or "Faculty",
+                    "startsAt": first_lc["starts_at"].isoformat(),
+                    "startsIn": starts_in,
+                }
+
+            week_items_by_date: dict[Any, list[dict[str, str]]] = {}
+            for lc in live_rows:
+                d_key = lc["starts_at"].date()
+                week_items_by_date.setdefault(d_key, []).append({"title": lc["title"], "type": "LIVE_CLASS"})
+            week_glance = []
+            for offset in range(7):
+                day_dt = (now_utc + timedelta(days=offset)).date()
+                day_items = week_items_by_date.get(day_dt, [])
+                week_glance.append({
+                    "label": "Today" if offset == 0 else day_dt.strftime("%a"),
+                    "isToday": offset == 0,
+                    "restDay": len(day_items) == 0 and day_dt.weekday() == 6,
+                    "items": day_items,
+                })
+
+            # --- 7. Cohort Rank (strictly within same institution, batch, and semester; no rank 0 for missing scores) ---
+            my_rank = None
+            batch_ranked_total = 0
+            if inst_id and batch_id:
+                rank_rows = await conn.fetch(
+                    """
+                    WITH dedup_ledger AS (
+                        SELECT DISTINCT ON (l.participant_user_id, l.parameter_code)
+                               l.participant_user_id,
+                               COALESCE(ep.pillar, l.pillar) AS pillar,
+                               l.normalized_pct,
+                               COALESCE(ep.weight, 1.0) AS param_weight
+                        FROM eedi_score_ledger l
+                        LEFT JOIN evaluation_parameters ep ON ep.code = l.parameter_code
+                        WHERE l.semester = $3
+                        ORDER BY l.participant_user_id, l.parameter_code,
+                                 CASE UPPER(l.score_source) WHEN 'MANUAL' THEN 1 WHEN 'AUTOMATIC' THEN 2 ELSE 3 END,
+                                 l.scored_at DESC
+                    ),
+                    pillar_scores AS (
+                        SELECT participant_user_id, pillar,
+                               SUM(normalized_pct * param_weight) / NULLIF(SUM(param_weight), 0) AS pillar_score
+                        FROM dedup_ledger
+                        GROUP BY participant_user_id, pillar
+                    ),
+                    ledger_scores AS (
+                        SELECT participant_user_id,
+                               ROUND(AVG(pillar_score)::numeric, 2)::float AS avg_score
+                        FROM pillar_scores
+                        GROUP BY participant_user_id
+                    ),
+                    cohort_scores AS (
+                        SELECT sp.user_id,
+                               COALESCE(
+                                   (SELECT ev.eedi_score FROM eedi_evaluations ev
+                                    WHERE ev.participant_user_id = sp.user_id AND ev.semester = $3
+                                      AND ev.evaluation_state IN ('LOCKED', 'SUBMITTED', 'REVISED')
+                                      AND ev.eedi_score IS NOT NULL
+                                    ORDER BY ev.version_number DESC, ev.submitted_at DESC NULLS LAST LIMIT 1),
+                                   (SELECT ls.avg_score FROM ledger_scores ls WHERE ls.participant_user_id = sp.user_id)
+                               ) AS score
+                        FROM student_profiles sp
+                        JOIN users u ON u.id = sp.user_id AND u.deleted_at IS NULL
+                        WHERE sp.institution_id = $1 AND sp.batch_id = $2
+                          AND COALESCE(sp.current_semester, $3) = $3
+                    ),
+                    ranked AS (
+                        SELECT user_id, score,
+                               DENSE_RANK() OVER (ORDER BY score DESC) AS rnk
+                        FROM cohort_scores
+                        WHERE score IS NOT NULL
+                    )
+                    SELECT user_id, rnk, (SELECT COUNT(*) FROM ranked) AS total_ranked
+                    FROM ranked
+                    WHERE user_id = $4
+                    """,
+                    inst_id,
+                    batch_id,
+                    current_sem,
+                    student_uuid,
+                )
+                if rank_rows:
+                    my_rank = int(rank_rows[0]["rnk"])
+                    batch_ranked_total = int(rank_rows[0]["total_ranked"])
 
             first_name = user["name"].split()[0] if user and user["name"] else "Participant"
-            eedi_score = float(latest_eval["eedi_score"]) if latest_eval and latest_eval["eedi_score"] is not None else None
+            continue_learning = None
+            active_enrolled = [r for r in enrolled if str(r["enrollment_status"] or "").upper() == "ACTIVE"]
+            target_enr = active_enrolled[0] if active_enrolled else (enrolled[0] if enrolled else None)
+            if target_enr:
+                c0 = target_enr
+                continue_learning = {
+                    "courseId": str(c0["course_id"]),
+                    "courseTitle": c0["course_title"],
+                    "percent": 100.0 if str(c0["enrollment_status"]).upper() == "COMPLETED" else 0.0,
+                    "nextLesson": None,
+                    "timeRemainingMinutes": None,
+                }
 
             return {
                 "student": {
@@ -709,15 +1029,41 @@ class StatsRepository:
                     "rollNumber": user["roll_number"] if user and user["roll_number"] else "N/A",
                     "departmentName": user["department_name"] if user and user["department_name"] else "General",
                     "batchName": user["batch_name"] if user and user["batch_name"] else "Active Cohort",
+                    "semester": current_sem,
                 },
                 "streak": {
-                    "days": 0,
+                    "days": int(active_days),
                     "lastActiveOn": None,
                 },
                 "readiness": {
                     "score": eedi_score,
                     "outOf": 100,
                     "hasData": eedi_score is not None,
+                    "trainerComponent": trainer_comp,
+                    "aiComponent": ai_comp,
+                    "pendingEvaluations": int(pending_evals_cnt),
+                },
+                "learningHoursThisWeek": learning_hours_week,
+                "pendingTasks": {
+                    "total": int(pending_assignments) + int(pending_evals_cnt),
+                    "assignments": int(pending_assignments),
+                    "awaitingTrainerReview": int(pending_evals_cnt),
+                },
+                "continueLearning": continue_learning,
+                "upcomingLiveSession": upcoming_live,
+                "weekAtAGlance": week_glance,
+                "leaderboard": {
+                    "myRank": my_rank,
+                    "outOf": batch_ranked_total,
+                    "top": [],
+                },
+                "gameSummary": {
+                    "publishedGamesCount": int(published_games_cnt),
+                    "totalAttempts": int(game_stats["total_attempts"] or 0) if game_stats else 0,
+                    "completedCount": int(game_stats["completed_count"] or 0) if game_stats else 0,
+                    "inProgressCount": int(game_stats["in_progress_count"] or 0) if game_stats else 0,
+                    "zeroScoreCount": int(game_stats["zero_score_count"] or 0) if game_stats else 0,
+                    "positiveScoreCount": int(game_stats["positive_score_count"] or 0) if game_stats else 0,
                 },
                 "attendance": {
                     "totalSessions": tot_att,

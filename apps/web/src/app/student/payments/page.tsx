@@ -803,6 +803,20 @@ function StudentPaymentsContent() {
         </Card>
 
         {/* Official GST Invoices Section */}
+        {invoicesQuery.error && (
+          <Card elevated>
+            <CardBody className="p-5 text-xs text-destructive">
+              Unable to load official tax invoices right now. Please refresh or try again shortly.
+            </CardBody>
+          </Card>
+        )}
+        {!invoicesQuery.error && !invoicesQuery.loading && invoicesList.length === 0 && (
+          <Card elevated>
+            <CardBody className="p-5 text-xs text-muted-foreground">
+              No verified tax invoices available yet. Official fee slips and GST invoices appear here once payment is verified.
+            </CardBody>
+          </Card>
+        )}
         {invoicesList.length > 0 && (
           <Card elevated>
             <CardHeader className="p-5 border-b border-border flex items-center justify-between">

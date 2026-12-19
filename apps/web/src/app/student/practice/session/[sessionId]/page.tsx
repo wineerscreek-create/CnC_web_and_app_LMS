@@ -67,19 +67,46 @@ export default function PracticeSessionPage() {
   }, [recording]);
 
   // Always release the microphone, even if the student navigates away mid-recording.
+  const secondsRef = React.useRef(0);
+  const mimeTypeRef = React.useRef('audio/webm');
+
+  React.useEffect(() => {
+    secondsRef.current = seconds;
+  }, [seconds]);
+
   React.useEffect(
     () => () => {
+      try {
+        if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+          recorderRef.current.stop();
+        }
+      } catch {
+        // Ignore recorder stop errors on unmount
+      }
       streamRef.current?.getTracks().forEach((track) => track.stop());
     },
     [],
   );
 
   async function startRecording() {
+    if (recorderRef.current && recorderRef.current.state === 'recording') {
+      return;
+    }
     setRecorderError(null);
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setRecorderError(
+        'Audio recording is not supported in this browser or context. Please use Chrome, Edge, Safari over HTTPS, or type your response below.',
+      );
+      setMode('type');
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
-      const recorder = new MediaRecorder(stream);
+      const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
+      const chosenMime = candidates.find((m) => MediaRecorder.isTypeSupported?.(m)) || '';
+      const recorder = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+      mimeTypeRef.current = recorder.mimeType || chosenMime || 'audio/webm';
       chunksRef.current = [];
       recorder.ondataavailable = (event) => {
         if (event.data.size) chunksRef.current.push(event.data);
@@ -89,31 +116,45 @@ export default function PracticeSessionPage() {
       recorderRef.current = recorder;
       setRecording(true);
       setSeconds(0);
-    } catch {
-      setRecorderError(
-        'We could not use your microphone. Allow microphone access in your browser, or type your answer instead.',
-      );
+      secondsRef.current = 0;
+    } catch (caught) {
+      const errName = (caught as { name?: string })?.name;
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        setRecorderError('Microphone permission was denied. Enable microphone access in browser settings or type your answer.');
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        setRecorderError('No microphone device was detected. Connect a microphone or type your answer.');
+      } else if (errName === 'NotReadableError') {
+        setRecorderError('Your microphone is currently in use by another application. Close it or type your answer.');
+      } else {
+        setRecorderError(
+          'We could not use your microphone. Allow microphone access in your browser, or type your answer instead.',
+        );
+      }
       setMode('type');
     }
   }
 
   function stopRecording() {
-    recorderRef.current?.stop();
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop();
+    }
     streamRef.current?.getTracks().forEach((track) => track.stop());
     setRecording(false);
   }
 
   async function uploadRecording() {
-    const blob = new Blob(chunksRef.current, { type: 'audio/webm' });
+    const mime = mimeTypeRef.current || 'audio/webm';
+    const ext = mime.includes('mp4') ? 'mp4' : mime.includes('ogg') ? 'ogg' : 'webm';
+    const blob = new Blob(chunksRef.current, { type: mime });
     if (!blob.size) return;
     setUploading(true);
     try {
       const form = new FormData();
       form.append('sessionId', params.sessionId);
       form.append('mediaType', 'audio');
-      form.append('durationSeconds', String(seconds));
+      form.append('durationSeconds', String(secondsRef.current));
       form.append('partial', 'false');
-      form.append('file', blob, 'answer.webm');
+      form.append('file', blob, `answer.${ext}`);
       await api.upload('/student/practice/upload', form);
       setUploaded(true);
       setAnswered((current) => new Set(current).add(index));

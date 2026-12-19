@@ -138,18 +138,27 @@ export function GameRunner({ gameId }: GameRunnerProps) {
     void initGame();
   }, [initGame]);
 
-  // Finish Attempt
+  // Finish Attempt (idempotent ref guard prevents double-submit from React StrictMode / timer)
+  const finishedRef = React.useRef(false);
+  const elapsedRef = React.useRef(0);
+  elapsedRef.current = elapsedSeconds;
+
   const handleFinishGame = React.useCallback(async () => {
-    if (!attemptId) return;
+    if (!attemptId || finishedRef.current) return;
+    finishedRef.current = true;
     try {
       const res = await api.post(`/student/games/${attemptId}/finish`, {
-        duration_seconds: elapsedSeconds,
+        duration_seconds: elapsedRef.current,
       });
       setSummary(res.data as AttemptSummary);
     } catch (err) {
+      finishedRef.current = false;
       toast.error((err as ApiError).message || 'Failed to finalize game.');
     }
-  }, [attemptId, elapsedSeconds]);
+  }, [attemptId]);
+
+  const handleFinishRef = React.useRef(handleFinishGame);
+  handleFinishRef.current = handleFinishGame;
 
   // Timer loop
   React.useEffect(() => {
@@ -163,14 +172,14 @@ export function GameRunner({ gameId }: GameRunnerProps) {
         }
         if (next >= timeLimitSeconds) {
           clearInterval(timer);
-          void handleFinishGame();
+          queueMicrotask(() => void handleFinishRef.current());
         }
         return next;
       });
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [loading, isPaused, summary, isGameOver, timeLimitSeconds, handleFinishGame]);
+  }, [loading, isPaused, summary, isGameOver, timeLimitSeconds]);
 
   // Handle answer submission
   const handleAnswer = async (selectedOption: number, responseTimeMs: number) => {

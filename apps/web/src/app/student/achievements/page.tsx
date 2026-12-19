@@ -1,10 +1,10 @@
 'use client';
 
-import { Award, Flame, Lock, ShieldCheck, Zap } from 'lucide-react';
+import { Award, Download, Flame, Lock, ShieldCheck, Zap } from 'lucide-react';
 
 import { PageHeader } from '@/components/shared/page-header';
 import { ProgressBar } from '@/components/shared/progress-bits';
-import { AsyncSection } from '@/components/shared/state';
+import { AsyncSection, EmptyState } from '@/components/shared/state';
 import { Card, CardBody, CardHeader, CardSubtitle, CardTitle } from '@/components/ui/card';
 import { useApi } from '@/hooks/useApi';
 import { cn } from '@/lib/cn';
@@ -54,7 +54,9 @@ export default function AchievementsPage() {
                   {data.streak.days} Days
                 </p>
                 <p className="mt-3 text-xs text-muted-foreground">
-                  Last active session on {data.streak.lastActiveOn}
+                  {data.streak?.lastActiveOn
+                    ? `Last active session on ${formatDate(data.streak.lastActiveOn)}`
+                    : 'No activity recorded yet'}
                 </p>
               </CardBody>
             </Card>
@@ -63,9 +65,9 @@ export default function AchievementsPage() {
               <CardBody className="p-5">
                 <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Badges Unlocked</p>
                 <p className="tnum mt-2 text-2xl font-bold font-mono text-heading">
-                  {data.badges.filter((badge: any) => badge.earned).length}
+                  {(data.badges ?? []).filter((badge: any) => badge.earned).length}
                   <span className="text-sm font-semibold text-muted-foreground ml-1">
-                    /{data.badges.length}
+                    /{(data.badges ?? []).length}
                   </span>
                 </p>
                 <p className="mt-3 text-xs text-muted-foreground">
@@ -75,8 +77,44 @@ export default function AchievementsPage() {
             </Card>
           </div>
 
+          {data.categories && (
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+              <Card className="border-border bg-card shadow-card">
+                <CardBody className="p-4">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Courses Completed</p>
+                  <p className="tnum mt-1 text-xl font-bold font-mono text-heading">{num(data.categories.coursesCompleted ?? 0)}</p>
+                </CardBody>
+              </Card>
+              <Card className="border-border bg-card shadow-card">
+                <CardBody className="p-4">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Assessments Passed</p>
+                  <p className="tnum mt-1 text-xl font-bold font-mono text-heading">{num(data.categories.assessmentsPassed ?? 0)}</p>
+                </CardBody>
+              </Card>
+              <Card className="border-border bg-card shadow-card">
+                <CardBody className="p-4">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">EEDI Parameters</p>
+                  <p className="tnum mt-1 text-xl font-bold font-mono text-heading">{num(data.categories.eediEvaluatedParams ?? 0)}</p>
+                </CardBody>
+              </Card>
+              <Card className="border-border bg-card shadow-card">
+                <CardBody className="p-4">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Games Completed</p>
+                  <p className="tnum mt-1 text-xl font-bold font-mono text-heading">{num(data.categories.gamesCompleted ?? 0)}</p>
+                </CardBody>
+              </Card>
+              <Card className="border-border bg-card shadow-card">
+                <CardBody className="p-4">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Attendance</p>
+                  <p className="tnum mt-1 text-xl font-bold font-mono text-heading">{num(data.categories.attendanceSessions ?? 0)}</p>
+                </CardBody>
+              </Card>
+            </div>
+          )}
+
           <div>
             <h2 className="text-base font-bold font-heading text-heading mb-4">Competency Badges</h2>
+            {Array.isArray(data.badges) && data.badges.length > 0 ? (
             <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
               {data.badges.map((badge: any) => {
                 const Icon = iconFor(badge.icon, Award);
@@ -133,6 +171,53 @@ export default function AchievementsPage() {
                 );
               })}
             </div>
+            ) : (
+              <EmptyState
+                title="No badges available yet"
+                body="Complete assessments, training sessions, and skill games to unlock milestone badges."
+              />
+            )}
+          </div>
+
+          <div>
+            <h2 className="text-base font-bold font-heading text-heading mb-4">Certificates</h2>
+            {Array.isArray(data.certificates) && data.certificates.length > 0 ? (
+              <div className="grid gap-4 sm:grid-cols-2">
+                {data.certificates.map((cert: any) => (
+                  <Card key={cert.id} className="border-border bg-card shadow-card">
+                    <CardBody className="flex items-center justify-between gap-4 p-5">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-accent/15 text-accent">
+                          <ShieldCheck className="size-5" aria-hidden />
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold font-heading text-heading truncate">{cert.title}</p>
+                          <p className="text-xs text-muted-foreground font-mono mt-0.5">
+                            {cert.certificateNo || 'Issued Certificate'} · {cert.issuedAt ? formatDate(cert.issuedAt) : 'Pending'}
+                          </p>
+                        </div>
+                      </div>
+                      {cert.downloadUrl && (
+                        <a
+                          href={cert.downloadUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-xs font-semibold text-heading hover:bg-muted"
+                        >
+                          <Download className="size-3.5" />
+                          Download
+                        </a>
+                      )}
+                    </CardBody>
+                  </Card>
+                ))}
+              </div>
+            ) : (
+              <EmptyState
+                title="No certificates issued yet"
+                body="Official certificates appear here once course and assessment completion criteria are met."
+              />
+            )}
           </div>
         </div>
       )}

@@ -597,6 +597,14 @@ class PracticeRepository:
 
         dimensions = ai_fb.get("dimensions", [])
         overall = session.get("overallScore") or ai_fb.get("overall") or 82.0
+        raw_playback = session.get("audioRecordingUrl")
+        playback_url = raw_playback
+        if raw_playback and not str(raw_playback).startswith(("http://", "https://", "/api/")):
+            try:
+                from app.services.storage import signed_url
+                playback_url = await signed_url(str(raw_playback), filename="practice-recording.webm")
+            except Exception:
+                playback_url = raw_playback
 
         return {
             "ready": True,
@@ -620,7 +628,7 @@ class PracticeRepository:
             },
             "metrics": ai_fb.get("metrics", {}),
             "transcript": {"text": session.get("transcript", "")},
-            "playbackUrl": session.get("audioRecordingUrl"),
+            "playbackUrl": playback_url,
             "grounded": True,
             "modelVersion": ai_fb.get("modelVersion", "eedi-ai-practice-v2.1"),
             "trainerReview": {

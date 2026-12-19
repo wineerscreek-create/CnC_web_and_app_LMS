@@ -84,8 +84,16 @@ export default function StudentDashboardPage() {
               userRole="Participant"
               roleSubtitle={`${data.streak?.days ?? 0}-Day Streak · ${data.student?.rollNumber || 'Active Cohort'}`}
               statLabel="Readiness"
-              statValue={data.readiness?.score ? `${data.readiness.score}%` : '—'}
-              statSubtext={data.readiness?.score ? 'Employability Index' : 'Pending evaluations'}
+              statValue={
+                data.readiness?.score !== null && data.readiness?.score !== undefined
+                  ? `${data.readiness.score}%`
+                  : '—'
+              }
+              statSubtext={
+                data.readiness?.score !== null && data.readiness?.score !== undefined
+                  ? 'Employability Index'
+                  : 'Pending evaluations'
+              }
               primaryAction={primaryAction}
               secondaryAction={{
                 label: 'My Courses',
@@ -406,7 +414,11 @@ export default function StudentDashboardPage() {
                   >
                     <Sparkles className="size-4 text-primary" />
                     <span className="mt-1.5 text-xs font-semibold text-foreground">Skill Games</span>
-                    <span className="text-[10px] text-muted-foreground">6 Fast Challenges</span>
+                    <span className="text-[10px] text-muted-foreground">
+                      {data.gameSummary?.publishedGamesCount
+                        ? `${data.gameSummary.publishedGamesCount} Skill Challenges`
+                        : 'Interactive Challenges'}
+                    </span>
                   </Link>
                 </div>
               </TiltCard>
@@ -441,9 +453,9 @@ export default function StudentDashboardPage() {
                   </span>
                   <div className="mt-2 flex items-baseline justify-between">
                     <span className="text-2xl font-bold font-mono text-heading">
-                      {summary.performanceSnapshot.averageScore !== null &&
-                      summary.performanceSnapshot.averageScore !== undefined
-                        ? `${num(summary.performanceSnapshot.averageScore, 1)}%`
+                      {summary.performanceSnapshot.overallAverage !== null &&
+                      summary.performanceSnapshot.overallAverage !== undefined
+                        ? `${num(summary.performanceSnapshot.overallAverage, 1)}%`
                         : '—'}
                     </span>
                     <Target className="size-4 text-accent" />
@@ -457,7 +469,7 @@ export default function StudentDashboardPage() {
                   </span>
                   <div className="mt-2 flex items-baseline justify-between">
                     <span className="text-2xl font-bold font-mono text-heading">
-                      {summary.performanceSnapshot.completedAssessments ?? 0}
+                      {summary.performanceSnapshot.completedCount ?? 0}
                     </span>
                     <Clock className="size-4 text-muted-foreground" />
                   </div>
@@ -509,24 +521,24 @@ export default function StudentDashboardPage() {
                     </CardSubtitle>
                   </div>
                   <Badge tone="mustard" className="font-mono text-xs">
-                    {(summary?.recentReports ?? []).length} Recent
+                    {(summary?.recentResults ?? []).length} Recent
                   </Badge>
                 </CardHeader>
                 <CardBody className="p-4 space-y-2.5">
-                  {Array.isArray(summary?.recentReports) && summary.recentReports.length > 0 ? (
-                    summary.recentReports.map((rep: any) => {
+                  {Array.isArray(summary?.recentResults) && summary.recentResults.length > 0 ? (
+                    summary.recentResults.map((rep: any) => {
                       const isPassed = rep.resultStatus === 'PASSED';
                       return (
                         <div
-                          key={rep.id}
+                          key={rep.reportId}
                           className="flex items-center justify-between gap-3 rounded-xl border border-border/80 bg-muted/20 p-3 hover:bg-muted/30 transition-colors"
                         >
                           <div className="min-w-0 flex-1">
                             <p className="text-xs font-bold text-heading truncate">
-                              {rep.assessmentTitle}
+                              {rep.title}
                             </p>
                             <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted-foreground">
-                              <span>{formatDate(rep.completedAt)}</span>
+                              <span>{formatDate(rep.submittedAt)}</span>
                               <span>·</span>
                               <span className="font-mono font-semibold text-foreground">
                                 {num(rep.score, 1)} / {num(rep.maxMarks, 1)} pts
@@ -544,11 +556,19 @@ export default function StudentDashboardPage() {
                             >
                               {rep.resultStatus}
                             </Badge>
-                            <Button asChild variant="secondary" size="sm" className="h-7 text-xs px-2.5">
-                              <Link href={`/student/progress?reportId=${rep.id}`}>
-                                View Report
-                              </Link>
-                            </Button>
+                            {rep.source !== 'EXCEL_IMPORT' ? (
+                              <Button asChild variant="secondary" size="sm" className="h-7 text-xs px-2.5">
+                                <Link href={`/student/progress?reportId=${rep.reportId}`}>
+                                  View Report
+                                </Link>
+                              </Button>
+                            ) : (
+                              <Button asChild variant="secondary" size="sm" className="h-7 text-xs px-2.5">
+                                <Link href="/student/progress">
+                                  View Progress
+                                </Link>
+                              </Button>
+                            )}
                           </div>
                         </div>
                       );
@@ -594,7 +614,7 @@ export default function StudentDashboardPage() {
                                 {evt.title}
                               </p>
                               <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted-foreground">
-                                <span>{formatDate(evt.scheduledAt)}</span>
+                                <span>{formatDate(evt.eventDate)}</span>
                                 {evt.trainerName && (
                                   <>
                                     <span>·</span>

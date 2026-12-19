@@ -156,15 +156,15 @@ export default function ProgressPage() {
     <AsyncSection query={query} skeleton="kpis">
       {(rawData) => {
         const overview = rawData?.overview || {
-          overallProgress: 75.0,
-          totalCourses: Array.isArray(rawData?.courses) ? rawData.courses.length : 1,
-          classesAttended: rawData?.practiceSessions ?? 22,
+          overallProgress: rawData?.overallProgress ?? 0,
+          totalCourses: Array.isArray(rawData?.courses) ? rawData.courses.length : 0,
+          classesAttended: rawData?.attendance?.attendedSessions ?? 0,
           classesMissed: 0,
-          assessmentAvg: 82.5,
-          gamesCompleted: 31,
-          eediScore: rawData?.readiness?.score ?? 78.5,
-          xpEarned: 1450,
-          streakDays: rawData?.streak?.days ?? 5,
+          assessmentAvg: rawData?.assessmentAvg ?? null,
+          gamesCompleted: rawData?.gamesCompleted ?? 0,
+          eediScore: rawData?.readiness?.score ?? null,
+          xpEarned: rawData?.xpEarned ?? 0,
+          streakDays: rawData?.streak?.days ?? 0,
         };
 
         const courses = Array.isArray(rawData?.courses) && rawData.courses.length > 0
@@ -194,7 +194,7 @@ export default function ProgressPage() {
                   name: `Semester ${i + 1}`,
                   status: i < 2 ? 'COMPLETED' : i === 2 ? 'IN_PROGRESS' : 'UPCOMING',
                   completionPercent: i < 2 ? 100 : i === 2 ? 65 : 0,
-                  score: i < 2 ? 80 + i * 2 : i === 2 ? 78.5 : null,
+                  score: null,
                   attendancePercent: i <= 2 ? 92.4 : 0,
                   classesAttended: i <= 2 ? 8 : 0,
                   classesTotal: 10,
@@ -255,7 +255,7 @@ export default function ProgressPage() {
         const legacyData = {
           readiness: {
             score: overview.eediScore,
-            delta: rawData?.readiness?.delta ?? 2.5,
+            delta: rawData?.readiness?.delta ?? null,
             hasData: overview.eediScore !== null && overview.eediScore !== undefined,
           },
           practiceSessions: overview.classesAttended,
@@ -422,7 +422,11 @@ export default function ProgressPage() {
               <Card className="p-4 border-border bg-card shadow-card">
                 <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Assessment Avg</p>
                 <div className="mt-2 flex items-baseline justify-between">
-                  <span className="text-2xl font-bold font-mono text-heading">{num(overview.assessmentAvg, 1)}%</span>
+                  <span className="text-2xl font-bold font-mono text-heading">
+                    {overview.assessmentAvg !== null && overview.assessmentAvg !== undefined
+                      ? `${num(overview.assessmentAvg, 1)}%`
+                      : '—'}
+                  </span>
                   <Target className="size-4 text-accent" aria-hidden />
                 </div>
                 <p className="mt-2 text-xs text-muted-foreground">Rubric evaluations</p>
@@ -441,7 +445,7 @@ export default function ProgressPage() {
                 <p className="text-[11px] font-bold uppercase tracking-wider text-heading">Overall EEDI</p>
                 <div className="mt-2 flex items-baseline justify-between">
                   <span className="text-2xl font-bold font-mono text-heading">
-                    {overview.eediScore ? num(overview.eediScore, 1) : '—'}
+                    {overview.eediScore !== null && overview.eediScore !== undefined ? num(overview.eediScore, 1) : '—'}
                   </span>
                   <TrendingUp className="size-4 text-accent" aria-hidden />
                 </div>

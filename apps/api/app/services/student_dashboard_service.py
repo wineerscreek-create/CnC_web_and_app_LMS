@@ -448,20 +448,40 @@ class StudentDashboardService:
 
             upcoming_events.sort(key=lambda x: x["eventDate"])
 
-            # 3. Overall Performance Snapshot
+            # 3. Overall Performance Snapshot (website assessment_reports + non-null Excel assessments)
+            from app.repositories.excel_assessment_repo import (
+                build_excel_assessment_items,
+                get_student_latest_excel_assessment,
+            )
+            excel_row = await get_student_latest_excel_assessment(conn, u_uuid)
+            excel_items = build_excel_assessment_items(excel_row)
+            if len(recent_results) < 5 and excel_items:
+                for ex in excel_items:
+                    if len(recent_results) >= 5:
+                        break
+                    recent_results.append(ex)
+
             perf_rows = await conn.fetch(
                 "SELECT percentage, result_status FROM assessment_reports WHERE student_user_id = $1",
                 u_uuid,
             )
-            tot = len(perf_rows)
-            avg = round(sum(float(r["percentage"]) for r in perf_rows) / max(1, tot), 2) if tot > 0 else 0.0
+            all_pcts = [float(r["percentage"]) for r in perf_rows if r["percentage"] is not None]
             passed = sum(1 for r in perf_rows if r["result_status"] == "PASSED")
+            for ex in excel_items:
+                if ex.get("percentage") is not None:
+                    all_pcts.append(float(ex["percentage"]))
+                    if ex.get("passed"):
+                        passed += 1
+            tot = len(all_pcts)
+            avg = round(sum(all_pcts) / max(1, tot), 2) if tot > 0 else None
+            pass_rate = round((passed / tot) * 100.0, 1) if tot > 0 else None
 
             performance_snapshot = {
                 "overallAverage": avg,
                 "completedCount": tot,
                 "passedCount": passed,
                 "failedCount": tot - passed,
+                "passRate": pass_rate,
             }
 
         return {

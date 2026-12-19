@@ -175,6 +175,8 @@ class GameEngine:
         attempt = await GameRepository.get_attempt(attempt_id)
         if not attempt:
             raise ValueError("Game attempt not found.")
+        if str(attempt.get("status") or "").upper() in ("COMPLETED", "ABANDONED", "TIMED_OUT", "FAILED"):
+            return attempt
 
         if attempt["status"] != "IN_PROGRESS":
             raise ValueError(f"Attempt is already {attempt['status']}.")
@@ -300,6 +302,8 @@ class GameEngine:
         attempt = await GameRepository.get_attempt(attempt_id)
         if not attempt:
             raise ValueError("Game attempt not found.")
+        if str(attempt.get("status") or "").upper() in ("COMPLETED", "ABANDONED", "TIMED_OUT", "FAILED"):
+            return attempt
 
         answers = await GameRepository.get_attempt_answers(attempt_id)
         game = await GameRepository.get_game_by_id(attempt["game_id"])

@@ -70,12 +70,17 @@ export default function ListeningQuestPluginGame({
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
   }, [currentQuestion, level, emitEvent]);
 
   // Audio synthesis handler
   const handleTogglePlay = () => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      setIsPlaying(!isPlaying);
+      setIsPlaying(false);
       return;
     }
 
@@ -85,6 +90,7 @@ export default function ListeningQuestPluginGame({
     } else {
       window.speechSynthesis.cancel();
       const utterance = new SpeechSynthesisUtterance(dialogueText);
+      utterance.lang = 'en-US';
       utterance.rate = playbackRate;
       utterance.onend = () => setIsPlaying(false);
       utterance.onerror = () => setIsPlaying(false);

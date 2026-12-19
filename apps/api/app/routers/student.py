@@ -82,7 +82,7 @@ StudentCtx = Depends(require_role(Role.STUDENT))
 
 MAX_RECORDING_BYTES = 120 * 1024 * 1024
 ALLOWED_MEDIA = (
-    "audio/webm", "audio/ogg", "audio/mpeg", "audio/mp4", "audio/wav", "audio/x-wav",
+    "audio/webm", "audio/ogg", "audio/mpeg", "audio/mp3", "audio/mp4", "audio/aac", "audio/x-m4a", "audio/wav", "audio/x-wav",
     "video/webm", "video/mp4",
 )
 
@@ -124,13 +124,14 @@ async def _profile(ctx: ScopeContext) -> dict[str, Any]:
                 program = f"B.Tech - {dept_name}" if dept_name else "B.Tech"
 
                 completeness = 70
-                if row.get("phone"):
+                row_d = dict(row)
+                if row_d.get("phone"):
                     completeness += 10
-                if row.get("roll_number") and str(row["roll_number"]) not in ("—", "N/A"):
+                if row_d.get("roll_number") and str(row_d["roll_number"]) not in ("—", "N/A"):
                     completeness += 10
-                if row.get("avatar_url"):
+                if row_d.get("avatar_url"):
                     completeness += 5
-                u_prefs = row.get("preferences") or {}
+                u_prefs = row_d.get("preferences") or {}
                 if isinstance(u_prefs, str):
                     try: u_prefs = json.loads(u_prefs)
                     except Exception: u_prefs = {}
@@ -139,26 +140,26 @@ async def _profile(ctx: ScopeContext) -> dict[str, Any]:
                 completeness = min(100, completeness)
 
                 return {
-                    "id": str(row["id"]),
-                    "userId": str(row["id"]),
-                    "name": row["name"],
+                    "id": str(row_d["id"]),
+                    "userId": str(row_d["id"]),
+                    "name": row_d["name"],
                     "firstName": parts[0],
                     "lastName": parts[1] if len(parts) > 1 else "",
-                    "email": row["email"],
-                    "phone": row["phone"],
-                    "rollNumber": row["roll_number"] or "N/A",
-                    "batchId": str(row["batch_id"]) if row.get("batch_id") else None,
+                    "email": row_d["email"],
+                    "phone": row_d.get("phone"),
+                    "rollNumber": row_d.get("roll_number") or "N/A",
+                    "batchId": str(row_d["batch_id"]) if row_d.get("batch_id") else None,
                     "batchName": batch_name,
                     "batchCode": batch_code,
-                    "semester": row["semester"] if batch_name else None,
-                    "academicYear": row["academic_year"],
+                    "semester": row_d.get("semester") if batch_name else None,
+                    "academicYear": row_d.get("academic_year"),
                     "section": section,
                     "program": program,
-                    "departmentId": str(row["department_id"]) if row["department_id"] else None,
+                    "departmentId": str(row_d["department_id"]) if row_d.get("department_id") else None,
                     "departmentName": dept_name,
-                    "institutionId": str(row["institution_id"]) if row["institution_id"] else None,
-                    "institutionName": row["institution_name"] or "Institution",
-                    "avatarUrl": row.get("avatar_url"),
+                    "institutionId": str(row_d["institution_id"]) if row_d.get("institution_id") else None,
+                    "institutionName": row_d.get("institution_name") or "Institution",
+                    "avatarUrl": row_d.get("avatar_url"),
                     "profileCompleteness": completeness,
                 }
     profile = await StudentProfileRepo(ctx).find_one({"userId": ctx.user_id})
@@ -169,34 +170,49 @@ async def _profile(ctx: ScopeContext) -> dict[str, Any]:
 
 # --------------------------------------------------------------------------- dashboard pieces
 async def _streak(ctx: ScopeContext) -> dict[str, Any]:
-    """Consecutive days with any XP-earning activity."""
+    """Consecutive UTC days with verified learning/assessment/game activity."""
     if settings.USE_POSTGRES:
         from app.db.postgres import get_pg_connection
         import uuid as _uuid
-        try:
-            async with get_pg_connection() as conn:
-                days_rows = await conn.fetch("""
-                    SELECT DISTINCT DATE(marked_at) as act_date FROM attendance_records WHERE participant_user_id = $1::uuid AND marked_at IS NOT NULL
+        async with get_pg_connection() as conn:
+            days_rows = await conn.fetch(
+                """
+                SELECT DISTINCT act_date FROM (
+                    SELECT DATE(marked_at AT TIME ZONE 'UTC') AS act_date
+                    FROM attendance_records
+                    WHERE participant_user_id = $1::uuid AND marked_at IS NOT NULL
                     UNION
-                    SELECT DISTINCT DATE(created_at) as act_date FROM game_attempts WHERE participant_user_id = $1::uuid AND created_at IS NOT NULL
-                    ORDER BY act_date DESC
-                """, _uuid.UUID(str(ctx.user_id)))
-                days = sorted([r["act_date"] for r in days_rows if r["act_date"]], reverse=True)
-                if not days:
-                    return {"days": 0, "lastActiveOn": None}
-                today = _now().date()
-                if (today - days[0]).days > 1:
-                    return {"days": 0, "lastActiveOn": days[0]}
-                streak, cursor = 1, days[0]
-                for day in days[1:]:
-                    if (cursor - day).days == 1:
-                        streak += 1
-                        cursor = day
-                    elif (cursor - day).days > 1:
-                        break
-                return {"days": streak, "lastActiveOn": days[0]}
-        except Exception:
-            return {"days": 1, "lastActiveOn": _now().date()}
+                    SELECT DATE(started_at AT TIME ZONE 'UTC') AS act_date
+                    FROM game_attempts
+                    WHERE participant_user_id = $1::uuid AND started_at IS NOT NULL
+                    UNION
+                    SELECT DATE(created_at AT TIME ZONE 'UTC') AS act_date
+                    FROM practice_sessions
+                    WHERE participant_user_id = $1::uuid AND created_at IS NOT NULL
+                    UNION
+                    SELECT DATE(created_at AT TIME ZONE 'UTC') AS act_date
+                    FROM quiz_attempts
+                    WHERE student_user_id = $1::uuid AND created_at IS NOT NULL
+                ) d
+                WHERE act_date IS NOT NULL
+                ORDER BY act_date DESC
+                """,
+                _uuid.UUID(str(ctx.user_id)),
+            )
+            days = sorted([r["act_date"] for r in days_rows if r["act_date"]], reverse=True)
+            if not days:
+                return {"days": 0, "lastActiveOn": None}
+            today = _now().date()
+            if (today - days[0]).days > 1:
+                return {"days": 0, "lastActiveOn": days[0].isoformat()}
+            streak, cursor = 1, days[0]
+            for day in days[1:]:
+                if (cursor - day).days == 1:
+                    streak += 1
+                    cursor = day
+                elif (cursor - day).days > 1:
+                    break
+            return {"days": streak, "lastActiveOn": days[0].isoformat()}
 
     events = await XpEventRepo(ctx).find_all(
         {"studentUserId": ctx.user_id}, projection={"at": 1}, limit=400, sort=[("at", -1)]
@@ -221,28 +237,28 @@ async def _total_xp(ctx: ScopeContext) -> dict[str, Any]:
     if settings.USE_POSTGRES:
         from app.db.postgres import get_pg_connection
         import uuid as _uuid
-        try:
-            async with get_pg_connection() as conn:
-                total = await conn.fetchval(
-                    "SELECT SUM(xp_earned) FROM game_attempts WHERE participant_user_id = $1::uuid",
-                    _uuid.UUID(str(ctx.user_id)),
-                ) or 0
-                total = int(total)
-                level = max(1, total // 150 + 1)
-                return {
-                    "total": total,
-                    "thisWeek": total,
-                    "level": level,
-                    "levelFloor": (level - 1) * 150,
-                    "levelCeiling": level * 150,
-                }
-        except Exception:
+        now_utc = _now()
+        week_start = (now_utc - timedelta(days=now_utc.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+        async with get_pg_connection() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT COALESCE(SUM(xp_earned), 0) AS total_xp,
+                       COALESCE(SUM(xp_earned) FILTER (WHERE started_at >= $2), 0) AS week_xp
+                FROM game_attempts
+                WHERE participant_user_id = $1::uuid
+                """,
+                _uuid.UUID(str(ctx.user_id)),
+                week_start,
+            )
+            total = int(row["total_xp"] or 0) if row else 0
+            this_week = int(row["week_xp"] or 0) if row else 0
+            level = max(1, total // 150 + 1)
             return {
-                "total": 0,
-                "thisWeek": 0,
-                "level": 1,
-                "levelFloor": 0,
-                "levelCeiling": 150,
+                "total": total,
+                "thisWeek": this_week,
+                "level": level,
+                "levelFloor": (level - 1) * 150,
+                "levelCeiling": level * 150,
             }
 
     rows = await XpEventRepo(ctx).aggregate(
@@ -709,36 +725,17 @@ async def _coach_insight(ctx: ScopeContext) -> dict[str, Any] | None:
 async def dashboard(ctx: ScopeContext = StudentCtx) -> dict[str, Any]:
     if settings.USE_POSTGRES and ctx.user_id:
         from app.repositories.stats_repo import StatsRepository
-        try:
-            pg_data = await StatsRepository.get_student_dashboard_data(ctx.user_id)
-            pg_data.setdefault("learningHoursThisWeek", 0.0)
-            pg_data.setdefault("pendingTasks", {"total": 0, "assignments": 0, "awaitingTrainerReview": 0})
-            pg_data.setdefault("continueLearning", None)
-            pg_data.setdefault("dailyQuest", None)
-            pg_data.setdefault("upcomingLiveSession", None)
-            pg_data.setdefault("skillBreakdown", [])
-            pg_data.setdefault("recommendedActivity", None)
-            pg_data.setdefault("weekAtAGlance", [])
-            pg_data.setdefault("leaderboard", {"myRank": None, "outOf": None, "top": []})
-            return {"success": True, "data": pg_data}
-        except Exception as e:
-            from app.core.logging import get_logger
-            get_logger("student.dashboard").warning(f"Error getting pg student dashboard data: {e}")
-            return {
-                "success": True,
-                "data": {
-                    "learningHoursThisWeek": 0.0,
-                    "pendingTasks": {"total": 0, "assignments": 0, "awaitingTrainerReview": 0},
-                    "continueLearning": None,
-                    "dailyQuest": None,
-                    "upcomingLiveSession": None,
-                    "skillBreakdown": [],
-                    "recommendedActivity": None,
-                    "weekAtAGlance": [],
-                    "leaderboard": {"myRank": None, "outOf": None, "top": []},
-                    "student": {"id": str(ctx.user_id), "name": ctx.name, "readinessScore": 0.0},
-                },
-            }
+        pg_data = await StatsRepository.get_student_dashboard_data(ctx.user_id)
+        pg_data.setdefault("learningHoursThisWeek", 0.0)
+        pg_data.setdefault("pendingTasks", {"total": 0, "assignments": 0, "awaitingTrainerReview": 0})
+        pg_data.setdefault("continueLearning", None)
+        pg_data.setdefault("dailyQuest", None)
+        pg_data.setdefault("upcomingLiveSession", None)
+        pg_data.setdefault("skillBreakdown", [])
+        pg_data.setdefault("recommendedActivity", None)
+        pg_data.setdefault("weekAtAGlance", [])
+        pg_data.setdefault("leaderboard", {"myRank": None, "outOf": 0, "top": []})
+        return {"success": True, "data": pg_data}
 
     profile = await _profile(ctx)
     score = await EediScoreRepo(ctx).find_one({"studentUserId": ctx.user_id}) or {}
@@ -1306,25 +1303,24 @@ async def complete_lesson(
 
 # --------------------------------------------------------------------------- XP helper
 async def _award_xp(
-    ctx: ScopeContext, *, amount: int, source: str, label: str | None = None
+    ctx: ScopeContext, *, amount: int, source: str, label: str | None = None, attempt_id: str | None = None
 ) -> None:
     if amount <= 0:
         return
     if settings.USE_POSTGRES:
-        try:
-            from app.db.postgres import get_pg_connection
-            import uuid as _uuid
-            async with get_pg_connection() as conn:
-                await conn.execute(
-                    """
-                    INSERT INTO game_events (user_id, event_type, metadata, created_at)
-                    VALUES ($1::uuid, 'xp_award', $2::jsonb, NOW())
-                    """,
-                    _uuid.UUID(str(ctx.user_id)),
-                    json.dumps({"amount": int(amount), "source": source, "label": label}),
-                )
-        except Exception:
-            pass
+        a_uuid = _safe_uuid(attempt_id)
+        if not a_uuid:
+            return
+        from app.db.postgres import get_pg_connection
+        async with get_pg_connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO game_events (attempt_id, event_type, payload, created_at)
+                VALUES ($1, 'xp_award', $2::jsonb, NOW())
+                """,
+                a_uuid,
+                json.dumps({"amount": int(amount), "source": source, "label": label}),
+            )
         return
 
     try:
@@ -1550,27 +1546,40 @@ async def submit_game_attempt(
         attempt_id = str(uuid.uuid4())
 
         async with get_pg_connection() as conn:
-            if g_uuid:
-                try:
-                    row = await conn.fetchrow(
-                        """
-                        INSERT INTO game_attempts (
-                            game_id, participant_user_id, institution_id, department_id,
-                            score, accuracy_percentage, status, current_difficulty, highest_difficulty,
-                            completed_at
-                        ) VALUES (
-                            $1, $2, $3, $4, $5, $6, 'COMPLETED', 'INTERMEDIATE', 'INTERMEDIATE', NOW()
-                        ) RETURNING id
-                        """,
-                        g_uuid, p_uuid, _safe_uuid(ctx.college_id), _safe_uuid(ctx.department_id),
-                        Decimal(str(score)), Decimal("85.0")
-                    )
-                    if row:
-                        attempt_id = str(row["id"])
-                except Exception:
-                    pass
+            if not g_uuid:
+                raise NotFound("Game not found")
+            qset = await GameRepository.get_active_question_set(g_uuid)
+            qset_id = qset["id"] if qset else await conn.fetchval(
+                "SELECT id FROM game_question_sets WHERE game_id = $1 ORDER BY is_active DESC, version DESC LIMIT 1",
+                g_uuid,
+            )
+            if not qset_id:
+                raise ValidationError("No question set configured for this game")
+            status_val = "COMPLETED" if payload.completed else "IN_PROGRESS"
+            completed_at_val = _now() if payload.completed else None
+            row = await conn.fetchrow(
+                """
+                INSERT INTO game_attempts (
+                    game_id, question_set_id, participant_user_id, institution_id, department_id,
+                    raw_score, xp_earned, status, current_difficulty, highest_difficulty,
+                    completed_at
+                ) VALUES (
+                    $1, $2, $3, $4, $5, $6, $7, $8, 'INTERMEDIATE', 'INTERMEDIATE', $9
+                ) RETURNING id
+                """,
+                g_uuid,
+                qset_id,
+                p_uuid,
+                _safe_uuid(ctx.college_id),
+                _safe_uuid(ctx.department_id),
+                Decimal(str(score)),
+                xp,
+                status_val,
+                completed_at_val,
+            )
+            attempt_id = str(row["id"])
 
-        await _award_xp(ctx, amount=xp, source="game", label=(g_data or {}).get("title", "Game Challenge"))
+        await _award_xp(ctx, amount=xp, source="game", label=(g_data or {}).get("title", "Game Challenge"), attempt_id=attempt_id)
         return {
             "success": True,
             "data": {
@@ -1657,14 +1666,141 @@ async def submit_game_attempt(
     }
 
 
+async def _achievement_category_stats(conn: Any, u_uuid: uuid.UUID) -> dict[str, Any]:
+    """Compute real achievement category metrics from PostgreSQL sources."""
+    courses_completed = int(await conn.fetchval(
+        "SELECT COUNT(*) FROM enrollments WHERE participant_user_id = $1 AND UPPER(enrollment_status::text) = 'COMPLETED'",
+        u_uuid,
+    ) or 0)
+    assessments_passed = int(await conn.fetchval(
+        "SELECT COUNT(*) FROM assessment_reports WHERE student_user_id = $1 AND result_status = 'PASSED'",
+        u_uuid,
+    ) or 0)
+    excel_assessments = int(await conn.fetchval(
+        "SELECT COUNT(*) FROM student_excel_assessments WHERE user_id = $1 AND (mid_sem_out_of_15 IS NOT NULL OR written_assessment_100 IS NOT NULL OR presentation_total IS NOT NULL)",
+        u_uuid,
+    ) or 0)
+    eedi_finalized = int(await conn.fetchval(
+        "SELECT COUNT(*) FROM eedi_evaluations WHERE participant_user_id = $1 AND evaluation_state IN ('LOCKED', 'SUBMITTED', 'REVISED')",
+        u_uuid,
+    ) or 0)
+    eedi_params = int(await conn.fetchval(
+        "SELECT COUNT(DISTINCT parameter_code) FROM eedi_score_ledger WHERE participant_user_id = $1",
+        u_uuid,
+    ) or 0)
+    games_completed = int(await conn.fetchval(
+        "SELECT COUNT(*) FROM game_attempts WHERE participant_user_id = $1 AND UPPER(status::text) = 'COMPLETED'",
+        u_uuid,
+    ) or 0)
+    attendance_present = int(await conn.fetchval(
+        "SELECT COUNT(*) FROM attendance_records WHERE participant_user_id = $1 AND UPPER(status::text) = 'PRESENT'",
+        u_uuid,
+    ) or 0)
+    excel_att_rows = int(await conn.fetchval(
+        "SELECT COUNT(*) FROM student_excel_assessments WHERE user_id = $1 AND attendance_raw IS NOT NULL",
+        u_uuid,
+    ) or 0)
+    return {
+        "coursesCompleted": courses_completed,
+        "assessmentsPassed": assessments_passed + excel_assessments,
+        "eediFinalizedCount": eedi_finalized,
+        "eediEvaluatedParams": eedi_params,
+        "gamesCompleted": games_completed,
+        "attendanceSessions": attendance_present + excel_att_rows,
+    }
+
+
 async def _earned_badges(ctx: ScopeContext, *, limit: int = 20) -> list[dict[str, Any]]:
     if settings.USE_POSTGRES:
-        return [
-            {"id": "first_login", "code": "first_login", "title": "Platform Pioneer", "description": "Successfully onboarded to Winners Creek LMS", "earned": True, "progressPercent": 100.0, "icon": "Award", "color": "#4F46E5"},
-            {"id": "first_attendance", "code": "first_attendance", "title": "First Step", "description": "Attended your first scheduled session", "earned": True, "progressPercent": 100.0, "icon": "CheckCircle2", "color": "#10B981"},
-            {"id": "streak_3", "code": "streak_3", "title": "Consistency Starter", "description": "Maintained a 3-day active streak", "earned": True, "progressPercent": 100.0, "icon": "Flame", "color": "#F59E0B"},
-            {"id": "game_master", "code": "game_master", "title": "Game Challenger", "description": "Completed cognitive game challenges", "earned": True, "progressPercent": 100.0, "icon": "Gamepad2", "color": "#8B5CF6"},
-        ][:limit]
+        from app.db.postgres import get_pg_connection
+        import uuid as _uuid
+        u_uuid = _uuid.UUID(str(ctx.user_id))
+        async with get_pg_connection() as conn:
+            stats = await _achievement_category_stats(conn, u_uuid)
+        streak = await _streak(ctx)
+        xp = await _total_xp(ctx)
+
+        badges = [
+            {
+                "id": "course_finisher",
+                "code": "course_finisher",
+                "category": "Course Completion",
+                "title": "Course Completer",
+                "description": "Complete at least one enrolled curriculum track",
+                "earned": stats["coursesCompleted"] >= 1,
+                "progressPercent": min(100.0, round(stats["coursesCompleted"] * 100.0, 1)),
+                "icon": "graduation-cap",
+                "color": "#4F46E5",
+            },
+            {
+                "id": "assessment_achiever",
+                "code": "assessment_achiever",
+                "category": "Assessment Performance",
+                "title": "Assessment Achiever",
+                "description": "Complete and pass a verified or institutional assessment",
+                "earned": stats["assessmentsPassed"] >= 1,
+                "progressPercent": min(100.0, round(stats["assessmentsPassed"] * 100.0, 1)),
+                "icon": "target",
+                "color": "#0EA5E9",
+            },
+            {
+                "id": "eedi_milestone",
+                "code": "eedi_milestone",
+                "category": "EEDI Performance",
+                "title": "Readiness Benchmark",
+                "description": "Record at least 10 EEDI parameters or a finalized evaluation",
+                "earned": stats["eediFinalizedCount"] >= 1 or stats["eediEvaluatedParams"] >= 10,
+                "progressPercent": 100.0 if stats["eediFinalizedCount"] >= 1 else min(100.0, round((stats["eediEvaluatedParams"] / 10.0) * 100.0, 1)),
+                "icon": "trending-up",
+                "color": "#10B981",
+            },
+            {
+                "id": "game_master",
+                "code": "game_master",
+                "category": "Game Participation",
+                "title": "Game Challenger",
+                "description": "Complete at least 1 skill game challenge",
+                "earned": stats["gamesCompleted"] >= 1,
+                "progressPercent": min(100.0, round(stats["gamesCompleted"] * 100.0, 1)),
+                "icon": "gamepad-2",
+                "color": "#8B5CF6",
+            },
+            {
+                "id": "first_attendance",
+                "code": "first_attendance",
+                "category": "Attendance",
+                "title": "Consistent Presence",
+                "description": "Attend at least 1 scheduled training session",
+                "earned": stats["attendanceSessions"] >= 1,
+                "progressPercent": min(100.0, round(stats["attendanceSessions"] * 100.0, 1)),
+                "icon": "checkcircle2",
+                "color": "#10B981",
+            },
+            {
+                "id": "streak_3",
+                "code": "streak_3",
+                "category": "Learning Consistency",
+                "title": "Consistency Starter",
+                "description": "Maintain a 3-day active learning streak",
+                "earned": streak["days"] >= 3,
+                "progressPercent": min(100.0, round((streak["days"] / 3.0) * 100.0, 1)),
+                "icon": "flame",
+                "color": "#F59E0B",
+            },
+            {
+                "id": "xp_500",
+                "code": "xp_500",
+                "category": "Experience",
+                "title": "XP Milestone 500",
+                "description": "Earn 500 XP across skill games and challenges",
+                "earned": xp["total"] >= 500,
+                "progressPercent": min(100.0, round((xp["total"] / 500.0) * 100.0, 1)),
+                "icon": "award",
+                "color": "#EC4899",
+            },
+        ]
+        badges.sort(key=lambda b: (not b["earned"], -b["progressPercent"]))
+        return badges[:limit]
 
     catalogue = await AchievementRepo(ctx).find_all(limit=100, sort=[("order", 1)])
     score = await EediScoreRepo(ctx).find_one({"studentUserId": ctx.user_id}) or {}
@@ -1744,11 +1880,13 @@ async def achievements(ctx: ScopeContext = StudentCtx) -> dict[str, Any]:
                 for r in rows
             ]
             badges = await _earned_badges(ctx)
+            categories = await _achievement_category_stats(conn, u_uuid)
             return {
                 "success": True,
                 "data": {
                     "badges": badges,
                     "certificates": enriched,
+                    "categories": categories,
                     "xp": await _total_xp(ctx),
                     "streak": await _streak(ctx),
                 },
@@ -2459,7 +2597,9 @@ async def get_skill_gaps(
 # --------------------------------------------------------------------------- progress
 @router.get("/progress")
 async def progress(
-    weeks: int = Query(8, ge=1, le=52), ctx: ScopeContext = StudentCtx
+    weeks: int = Query(8, ge=1, le=52),
+    semester: int | None = Query(None, ge=1, le=8),
+    ctx: ScopeContext = StudentCtx,
 ) -> dict[str, Any]:
     if settings.USE_POSTGRES and ctx.user_id:
         from app.db.postgres import get_pg_connection
@@ -2528,6 +2668,15 @@ async def progress(
             # 5. Build dynamic multi-course progression
             total_completion_acc = 0.0
             courses_list = []
+            excel_att = None
+            from app.repositories.excel_assessment_repo import (
+                build_excel_attendance_summary,
+                get_student_latest_excel_assessment,
+            )
+            excel_row = await get_student_latest_excel_assessment(conn, s_uuid, preferred_semester=semester, strict_semester=(semester is not None))
+            excel_att = build_excel_attendance_summary(excel_row)
+
+            c_att_pct_fallback = excel_att["percent"] if excel_att else 0.0
             for r in enrolls:
                 e = dict(r)
                 cid = str(e["course_id"])
@@ -2556,11 +2705,13 @@ async def progress(
                 course_atts = att_by_course.get(cid, att_by_course.get("general", []))
                 c_att_total = len(course_atts)
                 c_att_pres = sum(1 for a in course_atts if (a.get("status") or "").lower() == "present")
-                c_att_pct = round((c_att_pres / c_att_total * 100), 1) if c_att_total > 0 else 85.0
+                c_att_pct = round((c_att_pres / c_att_total * 100), 1) if c_att_total > 0 else c_att_pct_fallback
 
                 course_evals = eval_by_course.get(cid, eval_by_course.get("general", []))
                 latest_eval = course_evals[0] if course_evals else None
-                c_eedi = float(latest_eval["eedi_score"]) if latest_eval and latest_eval.get("eedi_score") is not None else 78.5
+                c_eedi = float(latest_eval["eedi_score"]) if latest_eval and latest_eval.get("eedi_score") is not None else 0.0
+                c_eval_scores = [float(ev["eedi_score"]) for ev in course_evals if ev.get("eedi_score") is not None]
+                c_eval_avg = round(sum(c_eval_scores) / len(c_eval_scores), 1) if c_eval_scores else 0.0
 
                 curr_p = e.get("current_period") or 1
                 periods = []
@@ -2607,13 +2758,13 @@ async def progress(
                     "currentPeriodName": e.get("current_period_name") or f"{p_label} {curr_p}",
                     "completionPercent": course_comp_pct,
                     "attendancePercent": c_att_pct,
-                    "assessmentScore": 82.5,
+                    "assessmentScore": c_eval_avg,
                     "eediScore": c_eedi,
                     "currentStage": f"{p_label} {curr_p} - In Progress",
                     "periods": periods,
                     "attendanceSummary": {
-                        "totalSessions": c_att_total or 22,
-                        "attended": c_att_pres or 22,
+                        "totalSessions": c_att_total,
+                        "attended": c_att_pres,
                         "missed": (c_att_total - c_att_pres) if c_att_total else 0,
                         "percentage": c_att_pct,
                         "records": [
@@ -2628,49 +2779,34 @@ async def progress(
                         ]
                     },
                     "assessmentSummary": {
-                        "averageScore": 82.5,
-                        "completedCount": len(eval_rows),
-                        "totalAvailable": 8,
+                        "averageScore": c_eval_avg,
+                        "completedCount": len(course_evals),
+                        "totalAvailable": len(course_evals),
                         "items": [
                             {
                                 "id": str(ev.get("course_id") or "ev1"),
                                 "title": f"Semester {ev.get('semester', 1)} Evaluation",
-                                "score": float(ev["eedi_score"]) if ev.get("eedi_score") is not None else 80.0,
+                                "score": float(ev["eedi_score"]) if ev.get("eedi_score") is not None else 0.0,
                                 "status": str(ev.get("status") or "COMPLETED").upper(),
                                 "date": ev["submitted_at"].isoformat() if ev.get("submitted_at") else None,
                             }
-                            for ev in eval_rows[:5]
+                            for ev in course_evals[:5]
                         ]
                     },
                     "gameSummary": {
-                        "gamesPlayed": max(game_cnt, 8),
-                        "totalScore": 2450,
-                        "bestGame": "Pattern Matrix Reasoning",
-                        "items": [
-                            {"name": "Cognitive Quickfire", "score": 850, "accuracy": 92, "playedAt": "2026-11-05"},
-                            {"name": "Scenario Quest", "score": 780, "accuracy": 88, "playedAt": "2026-11-03"},
-                            {"name": "Logic Sprint", "score": 820, "accuracy": 90, "playedAt": "2026-10-30"},
-                        ]
+                        "gamesPlayed": game_cnt,
+                        "totalScore": 0,
+                        "bestGame": None,
+                        "items": []
                     },
                     "quizSummary": {
-                        "quizzesAttempted": 12,
-                        "averageScore": 84.0,
-                        "items": [
-                            {"title": "Weekly Checkpoint 1", "score": 88.0, "passed": True, "date": "2026-11-01"},
-                            {"title": "Weekly Checkpoint 2", "score": 80.0, "passed": True, "date": "2026-11-05"},
-                        ]
+                        "quizzesAttempted": 0,
+                        "averageScore": 0.0,
+                        "items": []
                     },
                     "eediSummary": {
                         "score": c_eedi,
-                        "pillars": [
-                            {"pillar": "Communication", "score": 82.0, "proficiency": "Proficient"},
-                            {"pillar": "Problem Solving", "score": 79.5, "proficiency": "Proficient"},
-                            {"pillar": "Technical Agility", "score": 85.0, "proficiency": "Advanced"},
-                            {"pillar": "Team Collaboration", "score": 88.0, "proficiency": "Advanced"},
-                            {"pillar": "Leadership & Initiative", "score": 74.0, "proficiency": "Developing"},
-                            {"pillar": "Professional Ethics", "score": 90.0, "proficiency": "Exemplary"},
-                            {"pillar": "Continuous Learning", "score": 83.5, "proficiency": "Proficient"},
-                        ]
+                        "pillars": []
                     },
                     "financialSummary": {
                         "fee": float(e.get("fee") or 0.0),
@@ -2686,19 +2822,21 @@ async def progress(
                     }
                 })
 
-            avg_comp = round(total_completion_acc / max(1, len(courses_list)), 1) if courses_list else 78.5
-            current_eedi = float(eval_rows[0]["eedi_score"]) if eval_rows and eval_rows[0].get("eedi_score") is not None else 78.5
+            avg_comp = round(total_completion_acc / max(1, len(courses_list)), 1) if courses_list else 0.0
+            all_eval_scores = [float(ev["eedi_score"]) for ev in eval_rows if ev.get("eedi_score") is not None]
+            real_assessment_avg = round(sum(all_eval_scores) / len(all_eval_scores), 1) if all_eval_scores else 0.0
+            current_eedi = float(eval_rows[0]["eedi_score"]) if eval_rows and eval_rows[0].get("eedi_score") is not None else 0.0
 
             overview = {
                 "overallProgress": avg_comp,
-                "totalCourses": len(courses_list) or 1,
-                "classesAttended": total_attended or 22,
-                "classesMissed": total_missed or 2,
-                "assessmentAvg": 82.5,
-                "gamesCompleted": max(game_cnt, 8),
+                "totalCourses": len(courses_list),
+                "classesAttended": total_attended,
+                "classesMissed": total_missed,
+                "assessmentAvg": real_assessment_avg,
+                "gamesCompleted": game_cnt,
                 "eediScore": current_eedi,
-                "xpEarned": xp.get("total", 0) or 1450,
-                "streakDays": streak.get("days", 3),
+                "xpEarned": xp.get("total", 0),
+                "streakDays": streak.get("days", 0),
             }
 
             semester_tracking = []
@@ -2734,29 +2872,29 @@ async def progress(
                     "courses": courses_list,
                     "readiness": {
                         "score": current_eedi,
-                        "delta": 3.5,
-                        "hasData": True,
+                        "delta": 0.0,
+                        "hasData": bool(eval_rows),
                     },
-                    "practiceSessions": total_attended or 22,
+                    "practiceSessions": total_attended,
                     "streak": streak,
-                    "batchRank": {"rank": 5, "batchSize": 45, "percentile": 88},
+                    "batchRank": None,
                     "trend": [
-                        {"at": (_now() - timedelta(weeks=i*2)).isoformat(), "score": round(current_eedi - i*1.2, 1), "reason": "Evaluated Milestone"}
-                        for i in range(4, -1, -1)
+                        {"at": ev["submitted_at"].isoformat() if ev.get("submitted_at") else None, "score": float(ev["eedi_score"]), "reason": "Evaluated Milestone"}
+                        for ev in eval_rows[:5] if ev.get("eedi_score") is not None
                     ],
                     "skillBreakdown": breakdown,
                     "semesterTracking": semester_tracking,
                     "dayOneVsToday": {
                         "rows": [
-                            {"metric": "EEDI Readiness Score", "dayOne": 65.0, "today": current_eedi},
-                            {"metric": "Practice sessions completed", "dayOne": 0, "today": total_attended or 22},
-                            {"metric": "Quizzes attempted", "dayOne": 0, "today": 12},
-                            {"metric": "XP earned", "dayOne": 0, "today": xp.get("total", 1450)},
+                            {"metric": "EEDI Readiness Score", "dayOne": 0.0, "today": current_eedi},
+                            {"metric": "Practice sessions completed", "dayOne": 0, "today": total_attended},
+                            {"metric": "Games completed", "dayOne": 0, "today": game_cnt},
+                            {"metric": "XP earned", "dayOne": 0, "today": xp.get("total", 0)},
                         ],
-                        "dayOneAt": (_now() - timedelta(days=60)).isoformat(),
+                        "dayOneAt": None,
                     },
-                    "strongestSkill": max(with_data, key=lambda b: b["score"]) if with_data else breakdown[0],
-                    "focusArea": min(with_data, key=lambda b: b["score"]) if with_data else breakdown[1],
+                    "strongestSkill": max(with_data, key=lambda b: b["score"]) if with_data else (breakdown[0] if breakdown else None),
+                    "focusArea": min(with_data, key=lambda b: b["score"]) if with_data else (breakdown[1] if len(breakdown) > 1 else None),
                     "nextRecommendedActivity": {
                         "title": "Module Assessment",
                         "description": "Complete your upcoming competency milestone",
@@ -2768,19 +2906,11 @@ async def progress(
                         {
                             "at": ev["submitted_at"].isoformat() if ev.get("submitted_at") else None,
                             "activity": f"Semester {ev.get('semester', 1)} Milestone",
-                            "score": float(ev["eedi_score"]) if ev.get("eedi_score") is not None else 80.0,
-                            "delta": 2.0,
+                            "score": float(ev["eedi_score"]) if ev.get("eedi_score") is not None else 0.0,
+                            "delta": 0.0,
                             "trainerReviewed": True,
                         }
                         for ev in eval_rows[:5]
-                    ] or [
-                        {
-                            "at": (_now() - timedelta(days=3)).isoformat(),
-                            "activity": "Professional Communication Review",
-                            "score": 82.5,
-                            "delta": 3.0,
-                            "trainerReviewed": True,
-                        }
                     ],
                 },
             }
@@ -2837,15 +2967,15 @@ async def progress(
     semester_tracking = []
     courses_list = []
     overview = {
-        "overallProgress": 78.5,
-        "totalCourses": 1,
+        "overallProgress": 0.0,
+        "totalCourses": 0,
         "classesAttended": practice_count,
         "classesMissed": 0,
-        "assessmentAvg": 82.5,
+        "assessmentAvg": 0.0,
         "gamesCompleted": 0,
         "eediScore": score.get("finalScore"),
         "xpEarned": xp.get("total", 0) if isinstance(xp, dict) else 0,
-        "streakDays": 5,
+        "streakDays": 0,
     }
 
     if settings.USE_POSTGRES and ctx.user_id:
@@ -2911,6 +3041,15 @@ async def progress(
 
             # 5. Build dynamic multi-course progression
             total_completion_acc = 0.0
+            excel_att = None
+            from app.repositories.excel_assessment_repo import (
+                build_excel_attendance_summary,
+                get_student_latest_excel_assessment,
+            )
+            excel_row = await get_student_latest_excel_assessment(conn, s_uuid, preferred_semester=semester, strict_semester=(semester is not None))
+            excel_att = build_excel_attendance_summary(excel_row)
+
+            c_att_pct_fallback = excel_att["percent"] if excel_att else 0.0
             for r in enrolls:
                 e = dict(r)
                 cid = str(e["course_id"])
@@ -2939,11 +3078,13 @@ async def progress(
                 course_atts = att_by_course.get(cid, att_by_course.get("general", []))
                 c_att_total = len(course_atts)
                 c_att_pres = sum(1 for a in course_atts if (a.get("status") or "").lower() == "present")
-                c_att_pct = round((c_att_pres / c_att_total * 100), 1) if c_att_total > 0 else 85.0
+                c_att_pct = round((c_att_pres / c_att_total * 100), 1) if c_att_total > 0 else c_att_pct_fallback
 
                 course_evals = eval_by_course.get(cid, eval_by_course.get("general", []))
                 latest_eval = course_evals[0] if course_evals else None
-                c_eedi = float(latest_eval["eedi_score"]) if latest_eval and latest_eval.get("eedi_score") is not None else (score.get("finalScore") or 78.5)
+                c_eedi = float(latest_eval["eedi_score"]) if latest_eval and latest_eval.get("eedi_score") is not None else float(score.get("finalScore") or 0.0)
+                c_eval_scores = [float(ev["eedi_score"]) for ev in course_evals if ev.get("eedi_score") is not None]
+                c_eval_avg = round(sum(c_eval_scores) / len(c_eval_scores), 1) if c_eval_scores else 0.0
 
                 curr_p = e.get("current_period") or 1
                 periods = []
@@ -3004,13 +3145,13 @@ async def progress(
                     "currentPeriodName": e.get("current_period_name") or f"{p_label} {curr_p}",
                     "completionPercent": course_comp_pct,
                     "attendancePercent": c_att_pct,
-                    "assessmentScore": 82.5,
+                    "assessmentScore": c_eval_avg,
                     "eediScore": c_eedi,
                     "currentStage": f"{p_label} {curr_p} - In Progress",
                     "periods": periods,
                     "attendanceSummary": {
-                        "totalSessions": c_att_total or 22,
-                        "attended": c_att_pres or 22,
+                        "totalSessions": c_att_total,
+                        "attended": c_att_pres,
                         "missed": (c_att_total - c_att_pres) if c_att_total else 0,
                         "percentage": c_att_pct,
                         "records": [
@@ -3025,44 +3166,34 @@ async def progress(
                         ]
                     },
                     "assessmentSummary": {
-                        "averageScore": 82.5,
-                        "completedCount": 6,
-                        "totalAvailable": 8,
+                        "averageScore": c_eval_avg,
+                        "completedCount": len(course_evals),
+                        "totalAvailable": len(course_evals),
                         "items": [
-                            {"id": "a1", "title": "Foundation Diagnostic", "score": 85.0, "status": "COMPLETED", "date": "2026-10-15"},
-                            {"id": "a2", "title": "Core Milestone Assessment", "score": 80.0, "status": "COMPLETED", "date": "2026-10-28"},
-                            {"id": "a3", "title": "Applied Project Review", "score": 82.5, "status": "COMPLETED", "date": "2026-11-04"},
+                            {
+                                "id": str(ev.get("course_id") or "ev1"),
+                                "title": f"Semester {ev.get('semester', 1)} Evaluation",
+                                "score": float(ev["eedi_score"]) if ev.get("eedi_score") is not None else 0.0,
+                                "status": str(ev.get("status") or "COMPLETED").upper(),
+                                "date": ev["submitted_at"].isoformat() if ev.get("submitted_at") else None,
+                            }
+                            for ev in course_evals[:5]
                         ]
                     },
                     "gameSummary": {
-                        "gamesPlayed": max(game_cnt, 8),
-                        "totalScore": 2450,
-                        "bestGame": "Pattern Matrix Reasoning",
-                        "items": [
-                            {"name": "Cognitive Quickfire", "score": 850, "accuracy": 92, "playedAt": "2026-11-05"},
-                            {"name": "Scenario Quest", "score": 780, "accuracy": 88, "playedAt": "2026-11-03"},
-                            {"name": "Logic Sprint", "score": 820, "accuracy": 90, "playedAt": "2026-10-30"},
-                        ]
+                        "gamesPlayed": game_cnt,
+                        "totalScore": 0,
+                        "bestGame": None,
+                        "items": []
                     },
                     "quizSummary": {
-                        "quizzesAttempted": 12,
-                        "averageScore": 84.0,
-                        "items": [
-                            {"title": "Weekly Checkpoint 1", "score": 88.0, "passed": True, "date": "2026-11-01"},
-                            {"title": "Weekly Checkpoint 2", "score": 80.0, "passed": True, "date": "2026-11-05"},
-                        ]
+                        "quizzesAttempted": 0,
+                        "averageScore": 0.0,
+                        "items": []
                     },
                     "eediSummary": {
                         "score": c_eedi,
-                        "pillars": [
-                            {"pillar": "Communication", "score": 82.0, "proficiency": "Proficient"},
-                            {"pillar": "Problem Solving", "score": 79.5, "proficiency": "Proficient"},
-                            {"pillar": "Technical Agility", "score": 85.0, "proficiency": "Advanced"},
-                            {"pillar": "Team Collaboration", "score": 88.0, "proficiency": "Advanced"},
-                            {"pillar": "Leadership & Initiative", "score": 74.0, "proficiency": "Developing"},
-                            {"pillar": "Professional Ethics", "score": 90.0, "proficiency": "Exemplary"},
-                            {"pillar": "Continuous Learning", "score": 83.5, "proficiency": "Proficient"},
-                        ]
+                        "pillars": []
                     },
                     "financialSummary": {
                         "fee": float(e.get("fee") or 0.0),
@@ -3080,16 +3211,18 @@ async def progress(
 
             if courses_list:
                 avg_comp = round(total_completion_acc / len(courses_list), 1)
+                all_eval_scores = [float(ev["eedi_score"]) for ev in eval_rows if ev.get("eedi_score") is not None]
+                real_assessment_avg = round(sum(all_eval_scores) / len(all_eval_scores), 1) if all_eval_scores else 0.0
                 overview = {
                     "overallProgress": avg_comp,
                     "totalCourses": len(courses_list),
                     "classesAttended": total_attended or practice_count,
                     "classesMissed": total_missed,
-                    "assessmentAvg": 82.5,
-                    "gamesCompleted": max(game_cnt, 8),
-                    "eediScore": float(score.get("finalScore") or 78.5),
-                    "xpEarned": xp.get("total", 0) if isinstance(xp, dict) else 1450,
-                    "streakDays": 5,
+                    "assessmentAvg": real_assessment_avg,
+                    "gamesCompleted": game_cnt,
+                    "eediScore": float(score.get("finalScore") or 0.0),
+                    "xpEarned": xp.get("total", 0) if isinstance(xp, dict) else 0,
+                    "streakDays": 0,
                 }
 
             # Backwards compatibility: populate semester_tracking from first SEMESTER course or generic
@@ -3169,7 +3302,10 @@ async def progress(
 
 
 @router.get("/attendance")
-async def student_attendance(ctx: ScopeContext = StudentCtx) -> dict[str, Any]:
+async def student_attendance(
+    semester: int | None = Query(None, ge=1, le=8),
+    ctx: ScopeContext = StudentCtx,
+) -> dict[str, Any]:
     """Retrieve authentic attendance history strictly for the authenticated student."""
     if settings.USE_POSTGRES and ctx.user_id:
         from app.db.postgres import get_pg_connection
@@ -3207,6 +3343,31 @@ async def student_attendance(ctx: ScopeContext = StudentCtx) -> dict[str, Any]:
             total = len(records)
             present_cnt = sum(1 for r in records if r["status"] == "present")
             pct_val = round((present_cnt / total) * 100.0, 1) if total > 0 else 0.0
+
+            from app.repositories.excel_assessment_repo import (
+                build_excel_attendance_summary,
+                get_student_latest_excel_assessment,
+            )
+            excel_row = await get_student_latest_excel_assessment(conn, s_uuid, preferred_semester=semester, strict_semester=(semester is not None))
+            excel_att = build_excel_attendance_summary(excel_row)
+            if total == 0 and excel_att is not None:
+                attended = excel_att["attendedSessions"]
+                total = excel_att["totalSessions"]
+                present_cnt = int(round(attended)) if attended is not None else 0
+                pct_val = excel_att["percent"]
+                records.append({
+                    "id": f"excel-att-sem-{excel_att['semester']}",
+                    "status": "present" if pct_val >= 75.0 else "absent",
+                    "date": excel_att["updatedAt"],
+                    "topic": f"Sem {excel_att['semester']} Classroom Attendance ({excel_att['sourceSheet'] or 'Excel'})",
+                    "room": None,
+                    "trainerName": "Institutional Record",
+                    "batchName": excel_att["sourceSheet"],
+                    "remark": f"{attended if attended is not None else '—'}/33 sessions ({excel_att['outOf10'] if excel_att['outOf10'] is not None else '—'}/10)",
+                    "markedAt": excel_att["updatedAt"],
+                    "source": "EXCEL_IMPORT",
+                })
+
             return {
                 "success": True,
                 "data": {
@@ -3214,6 +3375,7 @@ async def student_attendance(ctx: ScopeContext = StudentCtx) -> dict[str, Any]:
                     "totalSessions": total,
                     "presentCount": present_cnt,
                     "attendancePercent": pct_val,
+                    "excelAttendance": excel_att,
                 },
             }
 
@@ -5426,7 +5588,7 @@ async def list_student_payments(ctx: ScopeContext = StudentCtx) -> dict[str, Any
                 for r in rows:
                     pid = str(r["id"])
                     st = str(r["status"]).lower()
-                    inv_num = r["invoice_number"] or f"INV-{r['utr'] or pid[:8].upper()}"
+                    inv_num = r["invoice_number"] if st == "verified" else None
                     out.append({
                         "id": pid,
                         "courseTitle": r["course_title"] or f"Semester {r['semester']} Curriculum Fee",
@@ -5605,9 +5767,80 @@ async def checkout_course(payload: dict[str, Any], ctx: ScopeContext = StudentCt
     return {"success": True, "data": res}
 
 
+async def _is_invoice_authoritatively_paid(conn: Any, inv: dict[str, Any]) -> bool:
+    """Verify an invoice is settled using invoice-scoped payments (never sharing another invoice's payment)."""
+    inv_status = str(inv.get("status") or "ISSUED").upper()
+    if inv_status in ("CANCELLED", "VOID", "REFUNDED", "DRAFT"):
+        return False
+    total_amt = float(inv.get("total_amount") or 0.0)
+    pay_id = inv.get("payment_id")
+    if pay_id:
+        p_row = await conn.fetchrow("SELECT status, amount FROM payments WHERE id = $1", pay_id)
+        if not p_row:
+            return False
+        p_status = str(p_row["status"]).upper()
+        if p_status in ("REFUNDED", "FAILED", "REJECTED"):
+            return False
+
+    direct_sum = await conn.fetchval(
+        """
+        SELECT COALESCE(SUM(pv.amount), 0)
+        FROM payments pv
+        WHERE (pv.id = $1 OR pv.invoice_id = $2)
+          AND UPPER(pv.status::text) = 'VERIFIED'
+        """,
+        pay_id,
+        inv.get("id"),
+    )
+    direct_amt = float(direct_sum or 0.0)
+    if total_amt == 0:
+        return direct_amt >= 0 and pay_id is not None
+    if direct_amt >= total_amt:
+        return True
+
+    # Unlinked verified payments on (enrollment_id, semester_number) that do NOT belong to any other invoice
+    unlinked_sum = await conn.fetchval(
+        """
+        SELECT COALESCE(SUM(pv.amount), 0)
+        FROM payments pv
+        WHERE pv.enrollment_id = $1
+          AND pv.semester = $2
+          AND UPPER(pv.status::text) = 'VERIFIED'
+          AND pv.invoice_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM invoices other WHERE other.payment_id = pv.id)
+        """,
+        inv.get("enrollment_id"),
+        inv.get("semester_number"),
+    )
+    unlinked_amt = float(unlinked_sum or 0.0)
+    if unlinked_amt <= 0:
+        return False
+
+    # Cumulative shortfall up to this invoice in chronological order so one payment cannot satisfy two invoices
+    shortfall_sum = await conn.fetchval(
+        """
+        SELECT COALESCE(SUM(GREATEST(0, i2.total_amount - COALESCE((
+            SELECT SUM(pv2.amount) FROM payments pv2
+            WHERE (pv2.id = i2.payment_id OR pv2.invoice_id = i2.id)
+              AND UPPER(pv2.status::text) = 'VERIFIED'
+        ), 0))), 0)
+        FROM invoices i2
+        WHERE i2.enrollment_id = $1
+          AND i2.semester_number = $2
+          AND UPPER(COALESCE(i2.status, 'ISSUED')) NOT IN ('CANCELLED', 'VOID', 'REFUNDED', 'DRAFT')
+          AND (i2.issued_at < $3 OR (i2.issued_at = $3 AND i2.id <= $4))
+        """,
+        inv.get("enrollment_id"),
+        inv.get("semester_number"),
+        inv.get("issued_at"),
+        inv.get("id"),
+    )
+    return unlinked_amt >= float(shortfall_sum or 0.0)
+
+
 @router.get("/invoices")
 async def list_student_invoices(ctx: ScopeContext = StudentCtx) -> dict[str, Any]:
-    """Retrieve all official GST invoices issued to the authenticated student."""
+    """Retrieve official GST invoices strictly for authoritatively paid/verified transactions."""
     from app.db.postgres import get_pg_connection
     try:
         u_uuid = uuid.UUID(str(ctx.user_id))
@@ -5617,7 +5850,7 @@ async def list_student_invoices(ctx: ScopeContext = StudentCtx) -> dict[str, Any
     async with get_pg_connection() as conn:
         rows = await conn.fetch(
             """
-            SELECT i.*, 
+            SELECT i.*,
                    c.title as course_title,
                    inst.name as institution_name,
                    COALESCE(p.utr, p.transaction_ref) as utr
@@ -5626,6 +5859,48 @@ async def list_student_invoices(ctx: ScopeContext = StudentCtx) -> dict[str, Any
             JOIN institutions inst ON i.institution_id = inst.id
             LEFT JOIN payments p ON i.payment_id = p.id
             WHERE i.participant_user_id = $1
+              AND UPPER(COALESCE(i.status, 'ISSUED')) NOT IN ('CANCELLED', 'VOID', 'REFUNDED', 'DRAFT')
+              AND (p.id IS NULL OR UPPER(p.status::text) NOT IN ('REFUNDED', 'FAILED', 'REJECTED'))
+              AND (
+                  (
+                      COALESCE((
+                          SELECT SUM(pv.amount) FROM payments pv
+                          WHERE (pv.id = i.payment_id OR pv.invoice_id = i.id)
+                            AND UPPER(pv.status::text) = 'VERIFIED'
+                      ), 0) >= i.total_amount
+                      AND (i.total_amount > 0 OR p.id IS NOT NULL)
+                  )
+                  OR (
+                      i.total_amount > 0
+                      AND COALESCE((
+                          SELECT SUM(pv.amount) FROM payments pv
+                          WHERE pv.enrollment_id = i.enrollment_id
+                            AND pv.semester = i.semester_number
+                            AND UPPER(pv.status::text) = 'VERIFIED'
+                            AND pv.invoice_id IS NULL
+                            AND NOT EXISTS (SELECT 1 FROM invoices other WHERE other.payment_id = pv.id)
+                      ), 0) >= COALESCE((
+                          SELECT SUM(GREATEST(0, i2.total_amount - COALESCE((
+                              SELECT SUM(pv2.amount) FROM payments pv2
+                              WHERE (pv2.id = i2.payment_id OR pv2.invoice_id = i2.id)
+                                AND UPPER(pv2.status::text) = 'VERIFIED'
+                          ), 0)))
+                          FROM invoices i2
+                          WHERE i2.enrollment_id = i.enrollment_id
+                            AND i2.semester_number = i.semester_number
+                            AND UPPER(COALESCE(i2.status, 'ISSUED')) NOT IN ('CANCELLED', 'VOID', 'REFUNDED', 'DRAFT')
+                            AND (i2.issued_at < i.issued_at OR (i2.issued_at = i.issued_at AND i2.id <= i.id))
+                      ), 0)
+                      AND COALESCE((
+                          SELECT SUM(pv.amount) FROM payments pv
+                          WHERE pv.enrollment_id = i.enrollment_id
+                            AND pv.semester = i.semester_number
+                            AND UPPER(pv.status::text) = 'VERIFIED'
+                            AND pv.invoice_id IS NULL
+                            AND NOT EXISTS (SELECT 1 FROM invoices other WHERE other.payment_id = pv.id)
+                      ), 0) > 0
+                  )
+              )
             ORDER BY i.issued_at DESC
             """,
             u_uuid,
@@ -5653,7 +5928,7 @@ async def list_student_invoices(ctx: ScopeContext = StudentCtx) -> dict[str, Any
                 "gst_amount": float(r["gst_amount"]),
                 "totalAmount": float(r["total_amount"]),
                 "total_amount": float(r["total_amount"]),
-                "utr": r.get("utr") or "N/A",
+                "utr": r["utr"] or "N/A",
                 "status": r["status"],
                 "issuedAt": r["issued_at"].isoformat() if r["issued_at"] else None,
                 "issued_at": r["issued_at"].isoformat() if r["issued_at"] else None,
@@ -5668,8 +5943,9 @@ async def student_download_invoice(
     invoice_id: str,
     ctx: ScopeContext = StudentCtx,
 ) -> Response:
-    """Download official student tax invoice as PDF."""
+    """Download official student tax invoice as PDF (paid/verified only)."""
     from app.services.invoice_service import get_invoice_details, generate_invoice_pdf
+    from app.db.postgres import get_pg_connection
     from uuid import UUID
     from app.core.errors import NotFound, ScopeForbidden
     try:
@@ -5683,6 +5959,10 @@ async def student_download_invoice(
 
     if str(inv.get("participant_user_id")) != str(ctx.user_id):
         raise ScopeForbidden("You cannot access another student's invoice.")
+
+    async with get_pg_connection() as conn:
+        if not await _is_invoice_authoritatively_paid(conn, inv):
+            raise ScopeForbidden("Invoice is not available until payment is verified.")
 
     pdf_bytes = generate_invoice_pdf(inv)
     filename = f"Invoice-{inv.get('invoice_number', 'download')}.pdf"
@@ -5698,8 +5978,9 @@ async def student_view_invoice_html(
     invoice_id: str,
     ctx: ScopeContext = StudentCtx,
 ) -> Response:
-    """View official student tax invoice as HTML."""
+    """View official student tax invoice as HTML (paid/verified only)."""
     from app.services.invoice_service import get_invoice_details, generate_invoice_html
+    from app.db.postgres import get_pg_connection
     from uuid import UUID
     from app.core.errors import NotFound, ScopeForbidden
     try:
@@ -5713,6 +5994,10 @@ async def student_view_invoice_html(
 
     if str(inv.get("participant_user_id")) != str(ctx.user_id):
         raise ScopeForbidden("You cannot access another student's invoice.")
+
+    async with get_pg_connection() as conn:
+        if not await _is_invoice_authoritatively_paid(conn, inv):
+            raise ScopeForbidden("Invoice is not available until payment is verified.")
 
     html = generate_invoice_html(inv)
     return Response(content=html, media_type="text/html")
@@ -5894,7 +6179,12 @@ async def get_payment_invoice(payment_id: str, ctx: ScopeContext = StudentCtx) -
             inv = await conn.fetchrow("SELECT * FROM invoices WHERE payment_id = $1", pid_uuid)
             if not inv:
                 raise NotFound("Invoice not found.")
-            return {"success": True, "invoice": dict(inv), "data": {"invoice": dict(inv)}}
+            if str(inv["participant_user_id"]) != str(ctx.user_id):
+                raise ScopeForbidden("You cannot access another student's invoice.")
+            inv_dict = dict(inv)
+            if not await _is_invoice_authoritatively_paid(conn, inv_dict):
+                raise ScopeForbidden("Invoice is not available until payment is verified.")
+            return {"success": True, "invoice": inv_dict, "data": {"invoice": inv_dict}}
 
     pid = ObjectId(payment_id)
     inv = await get_db().invoices.find_one({"paymentId": pid})
@@ -6381,12 +6671,13 @@ async def student_get_dashboard_summary(
 
 @router.get("/eedi")
 async def student_get_own_eedi(
+    semester: int | None = Query(None, ge=1, le=8),
     ctx: ScopeContext = StudentCtx,
 ) -> dict[str, Any]:
     """Self-only student EEDI performance dashboard (derives identity strictly from ctx.user_id)."""
     from app.services.student_eedi_service import get_student_own_eedi_performance
 
-    data = await get_student_own_eedi_performance(ctx)
+    data = await get_student_own_eedi_performance(ctx, semester=semester)
     return {"success": True, "data": data}
 
 

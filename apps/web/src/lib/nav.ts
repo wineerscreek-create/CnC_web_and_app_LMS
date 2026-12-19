@@ -18,6 +18,7 @@ import {
   Gamepad2,
   GraduationCap,
   HardDrive,
+  Layers,
   LayoutGrid,
   Lock,
   MessageSquare,
@@ -155,6 +156,8 @@ const SUPER_ADMIN: NavGroup[] = [
       { label: 'EEDI Performance', href: '/super-admin/eedi', icon: BarChart3 },
       { label: 'Conducted Quizzes', href: '/super-admin/assessments', icon: ClipboardList },
       { label: 'Payments & Revenue', href: '/super-admin/payments', icon: CreditCard },
+      { label: 'Service Requests', href: '/super-admin/services', icon: Layers },
+      { label: 'Careers & Hiring', href: '/super-admin/careers', icon: Briefcase },
     ],
   },
   {

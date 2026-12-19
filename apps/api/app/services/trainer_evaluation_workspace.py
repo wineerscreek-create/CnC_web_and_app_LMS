@@ -220,7 +220,8 @@ async def get_workspace_overview(
                    le.is_locked, le.eedi_score, le.submitted_at,
                    (SELECT COUNT(*) FROM evaluation_parameter_scores eps WHERE eps.evaluation_id = le.id) AS eval_param_count,
                    (SELECT COUNT(*) FROM evaluation_parameter_scores eps WHERE eps.evaluation_id = le.id AND eps.score_source = 'AUTOMATIC') AS auto_count,
-                   (SELECT COUNT(*) FROM evaluation_parameter_scores eps WHERE eps.evaluation_id = le.id AND eps.score_source = 'MANUAL') AS manual_count
+                   (SELECT COUNT(*) FROM evaluation_parameter_scores eps WHERE eps.evaluation_id = le.id AND eps.score_source = 'MANUAL') AS manual_count,
+                   EXISTS (SELECT 1 FROM student_excel_assessments sea WHERE sea.user_id = u.id) AS has_excel_baseline
             FROM users u
             LEFT JOIN student_profiles sp ON sp.user_id = u.id
             LEFT JOIN LATERAL (
@@ -260,6 +261,7 @@ async def get_workspace_overview(
                 "evaluatedCount": ev_cnt,
                 "automaticCount": int(r["auto_count"] or 0),
                 "manualCount": int(r["manual_count"] or 0),
+                "hasExcelBaseline": bool(r["has_excel_baseline"]),
                 "submittedAt": r["submitted_at"].isoformat() if r["submitted_at"] else None,
             })
 
@@ -298,19 +300,9 @@ async def get_student_workspace(ctx: ScopeContext, student_id: str) -> dict[str,
         registry = await EediPerformanceService.get_registered_parameters(conn)
         semester = int(student.get("current_semester") or student.get("batch_semester") or 3)
 
-        # Excel baseline (if present)
-        excel_row = await conn.fetchrow(
-            """
-            SELECT source_sheet, roll_number, excel_fee_status, attendance_raw, attendance_out_of_10,
-                   mid_sem_out_of_15, mid_sem_out_of_10, written_assessment_100,
-                   soft_skill_notebook, cv_status, self_awareness, confidence_level, interpersonal_level,
-                   team_work, innovation, problem_solving, grooming, presentation_total, trainer_feedback
-            FROM student_excel_assessments
-            WHERE user_id = $1 AND semester = $2
-            ORDER BY updated_at DESC LIMIT 1
-            """,
-            s_uuid, semester,
-        )
+        # Excel baseline (if present, preferring current semester without hiding prior semesters)
+        from app.repositories.excel_assessment_repo import get_student_latest_excel_assessment
+        excel_row = await get_student_latest_excel_assessment(conn, s_uuid, preferred_semester=semester)
 
         # All evaluation versions for this student (immutable history)
         eval_rows = await conn.fetch(

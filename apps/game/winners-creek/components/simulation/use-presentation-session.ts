@@ -74,8 +74,10 @@ export function usePresentationSession(slideCount: number) {
     requestMedia();
     const SR = window.SpeechRecognition ?? window.webkitSpeechRecognition;
     setSpeechSupported(Boolean(SR));
+    const streamCleanupRef = { current: stream };
+    streamCleanupRef.current = stream;
     return () => {
-      stream?.getTracks().forEach((t) => t.stop());
+      streamCleanupRef.current?.getTracks().forEach((t) => t.stop());
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -307,7 +309,7 @@ export function usePresentationSession(slideCount: number) {
 }
 
 function pickSupportedMimeType(): string {
-  const candidates = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"];
+  const candidates = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm", "video/mp4"];
   for (const c of candidates) {
     if (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported?.(c)) return c;
   }

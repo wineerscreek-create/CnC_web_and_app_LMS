@@ -2703,6 +2703,25 @@ async def admin_conducted_quiz_results(
     return {"success": True, "data": data}
 
 
+@router.get("/excel-assessments")
+async def admin_list_excel_assessments(
+    semester: int | None = Query(None),
+    sheet: str | None = Query(None),
+    search: str | None = Query(None),
+    page: int = Query(1, ge=1),
+    pageSize: int = Query(25, ge=1, le=100),
+    ctx: ScopeContext = AdminCtx,
+) -> dict[str, Any]:
+    from app.db.postgres import get_pg_connection
+    from app.repositories.excel_assessment_repo import list_scoped_excel_assessments
+
+    async with get_pg_connection() as conn:
+        data = await list_scoped_excel_assessments(
+            conn, ctx, semester=semester, sheet=sheet, search=search, page=page, page_size=pageSize
+        )
+    return {"success": True, **data}
+
+
 @router.get("/ai-usage")
 async def ai_usage(hours: int = Query(24, ge=1, le=720), ctx: ScopeContext = AdminCtx) -> dict[str, Any]:
     since = _now() - timedelta(hours=hours)

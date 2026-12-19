@@ -1023,6 +1023,33 @@ export default function HomePage() {
       {/* ------------------------------------------------------------------ 9.5 HOMEPAGE TESTIMONIALS */}
       <HomepageTestimonials />
 
+      {/* ------------------------------------------------------------------ 9.6 SERVICES & AI STUDIO */}
+      <section className="px-6 py-8">
+        <div className="mx-auto max-w-[1240px] rounded-3xl border border-border bg-card p-8 sm:p-10 shadow-card">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
+            <div className="max-w-2xl">
+              <span className="inline-flex rounded-full bg-primary/10 px-3 py-1 text-xs font-bold text-primary">
+                AI Tools, Document Studio &amp; Custom Services
+              </span>
+              <h2 className="mt-3 font-heading text-2xl sm:text-3xl font-bold text-heading">
+                SkillSharp Services &amp; Productivity Suite
+              </h2>
+              <p className="mt-2 text-sm text-muted-foreground">
+                Use our ATS Resume Analyzer, Course Recommender, and 8 instant PDF/Word/Excel/PowerPoint/Image converters, or submit a request for custom software, AI/ML, or institutional training.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-3 shrink-0">
+              <Button asChild variant="primary" size="md">
+                <Link href="/services">Open Services &amp; AI Tools</Link>
+              </Button>
+              <Button asChild variant="secondary" size="md">
+                <Link href="/about/careers">Explore Careers</Link>
+              </Button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* ------------------------------------------------------------------ 10. FINAL CTA SECTION */}
       <section className="px-6">
         <ScrollReveal3D className="mx-auto max-w-[1240px]">

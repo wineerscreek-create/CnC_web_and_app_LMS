@@ -272,6 +272,12 @@ export async function request<T = any>(path: string, options: RequestOptions = {
   const method = (rest.method || 'GET').toUpperCase();
   const isGet = method === 'GET';
 
+  const timeoutController = !rest.signal ? new AbortController() : null;
+  const timeoutMs = isRaw ? 60000 : 30000;
+  const timeoutHandle = timeoutController
+    ? setTimeout(() => timeoutController.abort(), timeoutMs)
+    : null;
+
   let response: Response;
   try {
     response = await fetch(buildUrl(path, params), {
@@ -279,6 +285,7 @@ export async function request<T = any>(path: string, options: RequestOptions = {
       method,
       credentials: 'include',
       headers: requestHeaders,
+      signal: rest.signal ?? timeoutController?.signal,
       body: isRaw ? (body as BodyInit) : body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch (caught) {
@@ -295,6 +302,8 @@ export async function request<T = any>(path: string, options: RequestOptions = {
       }
     }
     throw toApiError(0, null);
+  } finally {
+    if (timeoutHandle) clearTimeout(timeoutHandle);
   }
 
   if (response.status === 401 && !_retried && !path.startsWith('/auth/refresh')) {

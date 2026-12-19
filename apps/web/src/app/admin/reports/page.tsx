@@ -4,6 +4,7 @@ import { FileDown, Info, Layers, RefreshCw } from 'lucide-react';
 import * as React from 'react';
 import { toast } from 'sonner';
 
+import { ExcelAssessmentsPanel } from '@/components/assessment/ExcelAssessmentsPanel';
 import { ConductedQuizzesPanel } from '@/components/quiz/ConductedQuizzesPanel';
 import { PageHeader } from '@/components/shared/page-header';
 import { ReportDownload } from '@/components/shared/misc';
@@ -289,6 +290,12 @@ export default function AdminReportsPage() {
         resultsEndpointBase="/admin/conducted-quizzes"
         title="Institution Conducted Quizzes"
         subtitle="All quizzes, attempts, and assessment reports within your institution."
+      />
+
+      <ExcelAssessmentsPanel
+        endpoint="/admin/excel-assessments"
+        title="Imported Excel Assessment Records"
+        subtitle="Semester Excel assessment baselines (attendance, mid-sem, written, presentation, and trainer remarks) for your institution."
       />
     </GlobalPageBackground>
   );

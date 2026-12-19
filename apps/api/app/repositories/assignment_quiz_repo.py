@@ -4272,7 +4272,12 @@ class AssignmentRepository:
         inst_uuid = _safe_uuid(ctx.college_id)
 
         async with get_pg_connection() as conn:
-            where_sql = "WHERE (a.trainer_user_id = $1 OR a.batch_id = $2 OR $2 IS NULL) AND a.status != 'archived'"
+            where_sql = (
+                "WHERE (a.trainer_user_id = $1 OR EXISTS ("
+                "  SELECT 1 FROM batch_trainers bt "
+                "  WHERE bt.batch_id = a.batch_id AND bt.trainer_user_id = $1 AND bt.status = 'ACTIVE'"
+                ")) AND ($2::uuid IS NULL OR a.batch_id = $2::uuid) AND a.status != 'archived'"
+            )
             total = await conn.fetchval(f"SELECT COUNT(*) FROM assignments a {where_sql}", t_uuid, b_uuid)
 
             rows = await conn.fetch(

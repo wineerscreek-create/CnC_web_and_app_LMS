@@ -1914,11 +1914,11 @@ async def super_admin_toggle_game_status(
             g_uuid = UUID(str(game_id))
             await ControlCenterRepository.update_game_status(g_uuid, is_pub)
         except ValueError:
-            target_st = "ACTIVE" if is_pub else "DRAFT"
+            target_st = "PUBLISHED" if is_pub else "DRAFT"
             async with get_pg_connection() as conn:
                 await conn.execute("UPDATE games SET status = $1, updated_at = NOW() WHERE code = $2", target_st, game_id)
         await write_audit(ctx, action="update_status", entity_type="games", entity_id=game_id, detail=f"Game {game_id} set to published={is_pub}")
-        return {"success": True, "message": f"Game status updated to {'ACTIVE' if is_pub else 'DRAFT'}"}
+        return {"success": True, "message": f"Game status updated to {'PUBLISHED' if is_pub else 'DRAFT'}"}
 
     db = get_db()
     await db.game_definitions.update_one(
@@ -1934,7 +1934,7 @@ async def super_admin_update_game(game_code: str, payload: dict[str, Any], ctx: 
         is_pub = bool(payload.get("published", True)) if "published" in payload else None
         async with get_pg_connection() as conn:
             if is_pub is not None:
-                target_st = "ACTIVE" if is_pub else "DRAFT"
+                target_st = "PUBLISHED" if is_pub else "DRAFT"
                 await conn.execute("UPDATE games SET status = $1, updated_at = NOW() WHERE code = $2 OR id::text = $2", target_st, game_code)
             if "title" in payload:
                 await conn.execute("UPDATE games SET title = $1, updated_at = NOW() WHERE code = $2 OR id::text = $2", str(payload["title"]).strip(), game_code)
@@ -2256,7 +2256,7 @@ async def super_admin_list_invoices(
                 "gst_amount": float(r["gst_amount"]),
                 "totalAmount": float(r["total_amount"]),
                 "total_amount": float(r["total_amount"]),
-                "utr": r.get("utr") or "N/A",
+                "utr": r["utr"] or "N/A",
                 "status": r["status"],
                 "issuedAt": r["issued_at"].isoformat() if r["issued_at"] else None,
                 "issued_at": r["issued_at"].isoformat() if r["issued_at"] else None,
@@ -4213,6 +4213,33 @@ async def super_admin_conducted_quiz_results(
     from app.repositories.assignment_quiz_repo import QuizRepository
     data = await QuizRepository.get_scoped_quiz_results(ctx, quiz_id, batch_id=batchId)
     return {"success": True, "data": data}
+
+
+@router.get("/excel-assessments")
+async def super_admin_list_excel_assessments(
+    institutionId: str | None = Query(None),
+    semester: int | None = Query(None),
+    sheet: str | None = Query(None),
+    search: str | None = Query(None),
+    page: int = Query(1, ge=1),
+    pageSize: int = Query(25, ge=1, le=100),
+    ctx: ScopeContext = SuperAdminCtx,
+) -> dict[str, Any]:
+    from app.db.postgres import get_pg_connection
+    from app.repositories.excel_assessment_repo import list_scoped_excel_assessments
+
+    async with get_pg_connection() as conn:
+        data = await list_scoped_excel_assessments(
+            conn,
+            ctx,
+            institution_id=institutionId,
+            semester=semester,
+            sheet=sheet,
+            search=search,
+            page=page,
+            page_size=pageSize,
+        )
+    return {"success": True, **data}
 
 
 @router.get("/eedi/overview")
