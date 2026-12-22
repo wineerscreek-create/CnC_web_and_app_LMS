@@ -171,6 +171,7 @@ apps/web/e2e/
 **/*.spec.tsx
 apps/web/src/test/
 apps/web/vitest.config.ts
+!apps/web/vitest.config.ts
 .vite/
 
 # 10. Game Test Scripts, Test Assets & Agent Files

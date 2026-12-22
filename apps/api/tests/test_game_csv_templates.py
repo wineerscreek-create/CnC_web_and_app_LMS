@@ -18,7 +18,41 @@ async def test_game_csv_templates_validate_and_version_cleanly(baseline_data):
     headers = {"Authorization": f"Bearer {tok}"}
 
     async with get_pg_connection() as conn:
+        # Ensure at least one evaluation parameter exists (empty CI DB safe)
+        existing_param = await conn.fetchval("SELECT code FROM evaluation_parameters ORDER BY code LIMIT 1")
+        if not existing_param:
+            param_code = f"TST{sfx[:3].upper()}"
+            await conn.execute(
+                """
+                INSERT INTO evaluation_parameters (code, label, pillar, description, weight)
+                VALUES ($1, 'Test Parameter', 'COMMUNICATION', 'CI test parameter', 1.0)
+                ON CONFLICT (code) DO NOTHING
+                """,
+                param_code,
+            )
+            existing_param = param_code
+
         games = await conn.fetch("SELECT id, code, title FROM games WHERE status = 'PUBLISHED' ORDER BY code")
+        if not games:
+            # Seed representative game types on an empty CI database
+            seed_games = [
+                (f"email-escape-{sfx}", "Email Escape", "Communication"),
+                (f"reading-detective-{sfx}", "Reading Detective", "Reading"),
+                (f"read-escape-{sfx}", "Read and Escape", "Escape"),
+            ]
+            for gcode, gtitle, gcat in seed_games:
+                await conn.execute(
+                    """
+                    INSERT INTO games (id, code, title, description, category, status, supported_parameters)
+                    VALUES ($1, $2, $3, 'CI test game', $4, 'PUBLISHED', $5)
+                    """,
+                    uuid.uuid4(),
+                    gcode,
+                    gtitle,
+                    gcat,
+                    [existing_param],
+                )
+            games = await conn.fetch("SELECT id, code, title FROM games WHERE status = 'PUBLISHED' ORDER BY code")
         assert len(games) > 0, "Expected at least one published game"
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
