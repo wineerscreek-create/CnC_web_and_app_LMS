@@ -115,6 +115,8 @@ apps/api/tests/*
 !apps/api/tests/test_r2_storage.py
 !apps/api/tests/test_game_management_system.py
 !apps/api/tests/test_game_management_overlaps.py
+!apps/api/tests/test_game_csv_templates.py
+!apps/api/tests/test_student_games_assignments_and_rankings.py
 !apps/api/tests/test_sync_app_role.py
 !apps/api/tests/test_institute_messaging_system.py
 !apps/api/tests/test_trainer_profile_and_password_reset.py
@@ -164,6 +166,7 @@ apps/web/e2e/
 !apps/web/src/lib/messaging/*.test.ts
 !apps/web/src/lib/ws-url.test.ts
 **/*.test.tsx
+!apps/web/src/app/student/games/page.test.tsx
 **/*.spec.ts
 **/*.spec.tsx
 apps/web/src/test/

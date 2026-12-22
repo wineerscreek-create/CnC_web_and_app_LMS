@@ -46,6 +46,7 @@ import { DISCOVERED_PLUGINS } from '@games';
 
 interface GameRunnerProps {
   gameId: string;
+  assignmentId?: string;
 }
 
 interface AttemptSummary {
@@ -74,7 +75,7 @@ interface AttemptSummary {
   };
 }
 
-export function GameRunner({ gameId }: GameRunnerProps) {
+export function GameRunner({ gameId, assignmentId }: GameRunnerProps) {
   const router = useRouter();
 
   const [loading, setLoading] = React.useState(true);
@@ -109,7 +110,10 @@ export function GameRunner({ gameId }: GameRunnerProps) {
     setScore(0);
 
     try {
-      const res = await api.post(`/student/games/${gameId}/start`, {});
+      const res = await api.post(
+        `/student/games/${gameId}/start`,
+        assignmentId ? { assignmentId } : {},
+      );
       const data = res.data;
 
       setAttemptId(data.attemptId);
@@ -133,7 +137,7 @@ export function GameRunner({ gameId }: GameRunnerProps) {
     } finally {
       setLoading(false);
     }
-  }, [gameId, router]);
+  }, [gameId, assignmentId, router]);
 
   React.useEffect(() => {
     void initGame();

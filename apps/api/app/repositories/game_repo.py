@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -1901,3 +1902,424 @@ class GameRepository:
                 },
                 "items": items,
             }
+
+    # ------------------------------------------------------------------
+    # Student assignment-scoped visibility & privacy-safe rankings
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def resolve_effective_assignment_status(
+        status: str | None,
+        start_date: Any,
+        deadline: Any,
+        now: datetime | None = None,
+    ) -> str:
+        """Compute effective lifecycle status from stored status + timeline dates."""
+        ref = now or datetime.now(timezone.utc)
+        raw = str(status or "ACTIVE").upper().strip()
+        if raw == "ARCHIVED":
+            return "ARCHIVED"
+        if raw == "ENDED":
+            return "ENDED"
+        if deadline is not None:
+            dl = deadline if deadline.tzinfo else deadline.replace(tzinfo=timezone.utc)
+            if dl <= ref:
+                return "ENDED"
+        if raw == "SCHEDULED":
+            return "SCHEDULED"
+        if start_date is not None:
+            sd = start_date if start_date.tzinfo else start_date.replace(tzinfo=timezone.utc)
+            if sd > ref:
+                return "SCHEDULED"
+        return "ACTIVE"
+
+    @staticmethod
+    async def list_participant_assigned_games(
+        participant_id: UUID | str,
+        category: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return only game assignments belonging to the student's actual batch enrollment(s).
+
+        Each assignment is returned independently with attempt statistics strictly scoped
+        to ga.id so unassigned attempts and other batches never leak into this view.
+        """
+        p_uuid = _safe_uuid(participant_id)
+        if not p_uuid:
+            return []
+        async with get_pg_connection() as conn:
+            params: list[Any] = [p_uuid]
+            cat_clause = ""
+            if category and category.lower() != "all":
+                params.append(category)
+                cat_clause = f" AND g.category = ${len(params)}"
+            rows = await conn.fetch(
+                f"""
+                WITH student_batches AS (
+                    SELECT DISTINCT batch_id FROM (
+                        SELECT e.batch_id FROM enrollments e
+                        WHERE e.participant_user_id = $1
+                          AND e.batch_id IS NOT NULL
+                          AND e.enrollment_status IN ('ACTIVE', 'PENDING')
+                        UNION
+                        SELECT sp.batch_id FROM student_profiles sp
+                        WHERE sp.user_id = $1
+                          AND sp.batch_id IS NOT NULL
+                    ) b
+                ),
+                attempt_stats AS (
+                    SELECT
+                        assignment_id,
+                        COUNT(*) FILTER (WHERE UPPER(status::text) IN ('COMPLETED', 'IN_PROGRESS', 'FAILED', 'TIMED_OUT')) AS total_attempts,
+                        COUNT(*) FILTER (WHERE UPPER(status::text) IN ('COMPLETED', 'FAILED', 'TIMED_OUT')) AS finished_attempts,
+                        COUNT(*) FILTER (WHERE UPPER(status::text) = 'IN_PROGRESS') AS in_progress_cnt,
+                        COUNT(*) FILTER (WHERE UPPER(status::text) = 'COMPLETED') AS completed_cnt,
+                        COUNT(*) FILTER (WHERE UPPER(status::text) = 'COMPLETED' AND raw_score > 0) AS completed_pos_cnt,
+                        MAX(raw_score) FILTER (WHERE UPPER(status::text) = 'COMPLETED') AS best_score
+                    FROM game_attempts
+                    WHERE participant_user_id = $1
+                      AND assignment_id IS NOT NULL
+                    GROUP BY assignment_id
+                )
+                SELECT
+                    ga.id AS assignment_id,
+                    ga.game_id,
+                    ga.batch_id,
+                    b.name AS batch_name,
+                    ga.question_set_id,
+                    ga.start_date,
+                    ga.deadline,
+                    ga.max_attempts,
+                    ga.pass_score,
+                    ga.notes,
+                    ga.status AS assignment_status,
+                    ga.eedi_config,
+                    ga.created_at AS assigned_at,
+                    g.code,
+                    g.title,
+                    g.description,
+                    g.category,
+                    g.version,
+                    g.status AS game_status,
+                    g.duration_minutes,
+                    g.xp_reward,
+                    g.supported_parameters,
+                    g.config,
+                    COALESCE(ast.total_attempts, 0) AS active_attempts,
+                    COALESCE(ast.finished_attempts, 0) AS finished_attempts,
+                    COALESCE(ast.in_progress_cnt, 0) AS in_progress_cnt,
+                    COALESCE(ast.completed_cnt, 0) AS completed_cnt,
+                    COALESCE(ast.completed_pos_cnt, 0) AS completed_pos_cnt,
+                    ast.best_score
+                FROM game_assignments ga
+                JOIN student_batches sb ON sb.batch_id = ga.batch_id
+                JOIN games g ON g.id = ga.game_id AND g.status = 'PUBLISHED'
+                LEFT JOIN batches b ON b.id = ga.batch_id
+                LEFT JOIN attempt_stats ast ON ast.assignment_id = ga.id
+                WHERE 1=1 {cat_clause}
+                ORDER BY
+                    CASE ga.status
+                        WHEN 'ACTIVE' THEN 1
+                        WHEN 'SCHEDULED' THEN 2
+                        WHEN 'ENDED' THEN 3
+                        ELSE 4
+                    END,
+                    ga.deadline ASC NULLS LAST,
+                    ga.created_at DESC
+                """,
+                *params,
+            )
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    async def get_participant_assignment_by_id(
+        participant_id: UUID | str,
+        assignment_id: UUID | str,
+        game_id: UUID | str | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch a specific assignment only if it belongs to the student's batch enrollment(s)."""
+        p_uuid = _safe_uuid(participant_id)
+        a_uuid = _safe_uuid(assignment_id)
+        if not p_uuid or not a_uuid:
+            return None
+        g_uuid = _safe_uuid(game_id) if game_id is not None else None
+        async with get_pg_connection() as conn:
+            if g_uuid:
+                row = await conn.fetchrow(
+                    """
+                    SELECT ga.*
+                    FROM game_assignments ga
+                    WHERE ga.id = $2
+                      AND ga.game_id = $3
+                      AND ga.batch_id IN (
+                          SELECT e.batch_id FROM enrollments e
+                          WHERE e.participant_user_id = $1 AND e.batch_id IS NOT NULL
+                            AND e.enrollment_status IN ('ACTIVE', 'PENDING')
+                          UNION
+                          SELECT sp.batch_id FROM student_profiles sp
+                          WHERE sp.user_id = $1 AND sp.batch_id IS NOT NULL
+                      )
+                    LIMIT 1
+                    """,
+                    p_uuid, a_uuid, g_uuid,
+                )
+            else:
+                row = await conn.fetchrow(
+                    """
+                    SELECT ga.*
+                    FROM game_assignments ga
+                    WHERE ga.id = $2
+                      AND ga.batch_id IN (
+                          SELECT e.batch_id FROM enrollments e
+                          WHERE e.participant_user_id = $1 AND e.batch_id IS NOT NULL
+                            AND e.enrollment_status IN ('ACTIVE', 'PENDING')
+                          UNION
+                          SELECT sp.batch_id FROM student_profiles sp
+                          WHERE sp.user_id = $1 AND sp.batch_id IS NOT NULL
+                      )
+                    LIMIT 1
+                    """,
+                    p_uuid, a_uuid,
+                )
+            return dict(row) if row else None
+
+    @staticmethod
+    async def get_participant_any_assignment(
+        participant_id: UUID | str,
+        game_id: UUID | str,
+    ) -> dict[str, Any] | None:
+        """Find the most relevant assignment for a participant's batch (ACTIVE first, then SCHEDULED/ENDED/ARCHIVED)."""
+        p_uuid = _safe_uuid(participant_id)
+        g_uuid = _safe_uuid(game_id)
+        if not p_uuid or not g_uuid:
+            return None
+        async with get_pg_connection() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT ga.*
+                FROM game_assignments ga
+                WHERE ga.game_id = $2
+                  AND ga.batch_id IN (
+                      SELECT e.batch_id FROM enrollments e
+                      WHERE e.participant_user_id = $1 AND e.batch_id IS NOT NULL
+                        AND e.enrollment_status IN ('ACTIVE', 'PENDING')
+                      UNION
+                      SELECT sp.batch_id FROM student_profiles sp
+                      WHERE sp.user_id = $1 AND sp.batch_id IS NOT NULL
+                  )
+                ORDER BY
+                    CASE ga.status
+                        WHEN 'ACTIVE' THEN 1
+                        WHEN 'SCHEDULED' THEN 2
+                        WHEN 'ENDED' THEN 3
+                        ELSE 4
+                    END,
+                    ga.created_at DESC
+                LIMIT 1
+                """,
+                p_uuid, g_uuid,
+            )
+            return dict(row) if row else None
+
+    @staticmethod
+    async def get_student_game_rankings(
+        participant_user_id: UUID | str,
+    ) -> dict[str, Any]:
+        """Compute privacy-safe Batch, College, and Global ranks for the authenticated student ONLY.
+
+        Authoritative metric (reused from existing gamification leaderboard):
+            - Eligible attempts: completed assignment-scoped attempts (assignment_id IS NOT NULL, status = 'COMPLETED')
+              for non-deleted users. Historical unassigned attempts and invalid/incomplete attempts are excluded.
+            - Primary sort: SUM(xp_earned) DESC
+            - Tie-breaker: MAX(raw_score) DESC NULLS LAST
+            - Ranking function: DENSE_RANK()
+
+        Never returns other students' names, IDs, scores, avatars, or rank positions.
+        """
+        empty_slot = {"rank": None, "xp": None, "bestScore": None, "available": False}
+        result: dict[str, Any] = {
+            "metric": "assigned_game_xp",
+            "metricLabel": "Assigned Game XP",
+            "batch": dict(empty_slot),
+            "college": dict(empty_slot),
+            "global": dict(empty_slot),
+        }
+        p_uuid = _safe_uuid(participant_user_id)
+        if not p_uuid:
+            return result
+
+        async with get_pg_connection() as conn:
+            # Resolve student's verified primary batch and college from DB
+            scope_row = await conn.fetchrow(
+                """
+                SELECT
+                    COALESCE(
+                        sp.batch_id,
+                        (SELECT e.batch_id FROM enrollments e
+                         WHERE e.participant_user_id = $1
+                           AND e.batch_id IS NOT NULL
+                           AND e.enrollment_status IN ('ACTIVE', 'PENDING')
+                         ORDER BY e.created_at DESC NULLS LAST LIMIT 1)
+                    ) AS batch_id,
+                    COALESCE(
+                        sp.institution_id,
+                        b.institution_id,
+                        u.institution_id
+                    ) AS college_id
+                FROM users u
+                LEFT JOIN student_profiles sp ON sp.user_id = u.id
+                LEFT JOIN batches b ON b.id = COALESCE(
+                    sp.batch_id,
+                    (SELECT e.batch_id FROM enrollments e
+                     WHERE e.participant_user_id = $1
+                       AND e.batch_id IS NOT NULL
+                       AND e.enrollment_status IN ('ACTIVE', 'PENDING')
+                     ORDER BY e.created_at DESC NULLS LAST LIMIT 1)
+                )
+                WHERE u.id = $1 AND u.deleted_at IS NULL
+                """,
+                p_uuid,
+            )
+            batch_id = scope_row["batch_id"] if scope_row else None
+            college_id = scope_row["college_id"] if scope_row else None
+
+            # 1. Global Rank (all eligible students across platform)
+            global_row = await conn.fetchrow(
+                """
+                WITH scores AS (
+                    SELECT
+                        ga.participant_user_id,
+                        COALESCE(SUM(ga.xp_earned), 0)::bigint AS total_xp,
+                        MAX(ga.raw_score) AS best_score
+                    FROM game_attempts ga
+                    JOIN users u ON u.id = ga.participant_user_id AND u.deleted_at IS NULL
+                    WHERE ga.assignment_id IS NOT NULL
+                      AND UPPER(ga.status::text) = 'COMPLETED'
+                    GROUP BY ga.participant_user_id
+                ),
+                ranked AS (
+                    SELECT
+                        participant_user_id,
+                        total_xp,
+                        best_score,
+                        DENSE_RANK() OVER (ORDER BY total_xp DESC, best_score DESC NULLS LAST) AS rnk
+                    FROM scores
+                )
+                SELECT rnk, total_xp, best_score
+                FROM ranked
+                WHERE participant_user_id = $1
+                """,
+                p_uuid,
+            )
+            if global_row:
+                result["global"] = {
+                    "rank": int(global_row["rnk"]),
+                    "xp": int(global_row["total_xp"] or 0),
+                    "bestScore": float(global_row["best_score"]) if global_row["best_score"] is not None else None,
+                    "available": True,
+                }
+
+            # 2. College Rank (eligible students in the same college/institution)
+            if college_id:
+                college_row = await conn.fetchrow(
+                    """
+                    WITH college_members AS (
+                        SELECT DISTINCT user_id FROM (
+                            SELECT sp.user_id FROM student_profiles sp
+                            WHERE sp.institution_id = $1
+                            UNION
+                            SELECT u.id AS user_id FROM users u
+                            WHERE u.institution_id = $1 AND u.deleted_at IS NULL
+                            UNION
+                            SELECT e.participant_user_id AS user_id
+                            FROM enrollments e
+                            JOIN batches b ON b.id = e.batch_id
+                            WHERE b.institution_id = $1
+                              AND e.enrollment_status IN ('ACTIVE', 'PENDING')
+                        ) m
+                    ),
+                    scores AS (
+                        SELECT
+                            ga.participant_user_id,
+                            COALESCE(SUM(ga.xp_earned), 0)::bigint AS total_xp,
+                            MAX(ga.raw_score) AS best_score
+                        FROM game_attempts ga
+                        JOIN college_members cm ON cm.user_id = ga.participant_user_id
+                        JOIN users u ON u.id = ga.participant_user_id AND u.deleted_at IS NULL
+                        WHERE ga.assignment_id IS NOT NULL
+                          AND UPPER(ga.status::text) = 'COMPLETED'
+                        GROUP BY ga.participant_user_id
+                    ),
+                    ranked AS (
+                        SELECT
+                            participant_user_id,
+                            total_xp,
+                            best_score,
+                            DENSE_RANK() OVER (ORDER BY total_xp DESC, best_score DESC NULLS LAST) AS rnk
+                        FROM scores
+                    )
+                    SELECT rnk, total_xp, best_score
+                    FROM ranked
+                    WHERE participant_user_id = $2
+                    """,
+                    college_id,
+                    p_uuid,
+                )
+                if college_row:
+                    result["college"] = {
+                        "rank": int(college_row["rnk"]),
+                        "xp": int(college_row["total_xp"] or 0),
+                        "bestScore": float(college_row["best_score"]) if college_row["best_score"] is not None else None,
+                        "available": True,
+                    }
+
+            # 3. Batch Rank (eligible students in the same batch)
+            if batch_id:
+                batch_row = await conn.fetchrow(
+                    """
+                    WITH batch_members AS (
+                        SELECT DISTINCT user_id FROM (
+                            SELECT e.participant_user_id AS user_id
+                            FROM enrollments e
+                            WHERE e.batch_id = $1
+                              AND e.enrollment_status IN ('ACTIVE', 'PENDING')
+                            UNION
+                            SELECT sp.user_id FROM student_profiles sp
+                            WHERE sp.batch_id = $1
+                        ) m
+                    ),
+                    scores AS (
+                        SELECT
+                            ga.participant_user_id,
+                            COALESCE(SUM(ga.xp_earned), 0)::bigint AS total_xp,
+                            MAX(ga.raw_score) AS best_score
+                        FROM game_attempts ga
+                        JOIN batch_members bm ON bm.user_id = ga.participant_user_id
+                        JOIN users u ON u.id = ga.participant_user_id AND u.deleted_at IS NULL
+                        WHERE ga.assignment_id IS NOT NULL
+                          AND UPPER(ga.status::text) = 'COMPLETED'
+                        GROUP BY ga.participant_user_id
+                    ),
+                    ranked AS (
+                        SELECT
+                            participant_user_id,
+                            total_xp,
+                            best_score,
+                            DENSE_RANK() OVER (ORDER BY total_xp DESC, best_score DESC NULLS LAST) AS rnk
+                        FROM scores
+                    )
+                    SELECT rnk, total_xp, best_score
+                    FROM ranked
+                    WHERE participant_user_id = $2
+                    """,
+                    batch_id,
+                    p_uuid,
+                )
+                if batch_row:
+                    result["batch"] = {
+                        "rank": int(batch_row["rnk"]),
+                        "xp": int(batch_row["total_xp"] or 0),
+                        "bestScore": float(batch_row["best_score"]) if batch_row["best_score"] is not None else None,
+                        "available": True,
+                    }
+
+        return result

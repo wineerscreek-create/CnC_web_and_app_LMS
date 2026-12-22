@@ -193,3 +193,112 @@ class GameCSVService:
             "valid_rows": valid_rows,
             "preview": valid_rows[:5]
         }
+
+    @classmethod
+    async def get_template_schema(cls, game: dict[str, Any]) -> dict[str, Any]:
+        """Return authoritative CSV schema, valid values, and 2 sample rows for a specific game."""
+        valid_params_set = await cls.get_valid_eedi_parameters()
+        game_params_raw = [str(p).upper() for p in (game.get("supported_parameters") or []) if p]
+        game_params = [p for p in game_params_raw if p in valid_params_set]
+        fallback_params = sorted(valid_params_set)
+        effective_params = game_params if game_params else fallback_params[:6]
+
+        p1 = effective_params[0] if len(effective_params) >= 1 else "COM01"
+        p2 = effective_params[1] if len(effective_params) >= 2 else p1
+        game_code = str(game.get("code") or "game")
+        game_title = str(game.get("title") or game_code)
+        category = str(game.get("category") or "General")
+
+        required_columns = [
+            {"name": "question", "required": True, "description": "Question prompt text (non-empty)"},
+            {"name": "option_a", "required": True, "description": "Choice A text"},
+            {"name": "option_b", "required": True, "description": "Choice B text"},
+            {"name": "option_c", "required": True, "description": "Choice C text"},
+            {"name": "option_d", "required": True, "description": "Choice D text"},
+            {"name": "answer", "required": True, "description": "Correct option: A, B, C, D (or 0, 1, 2, 3)"},
+            {"name": "tag", "required": True, "description": "Topic or skill tag (e.g. Comprehension, Logic)"},
+            {"name": "eedi_parameter", "required": True, "description": "Valid EEDI parameter code from catalogue"},
+            {"name": "weight", "required": True, "description": "Positive numeric weight (e.g. 1.0, 1.5, 2.0)"},
+        ]
+        optional_columns = [
+            {"name": "difficulty", "required": False, "description": "BEGINNER (EASY/LOW), INTERMEDIATE (MEDIUM/MID), or ADVANCED (HIGH/HARD). Default: INTERMEDIATE"},
+            {"name": "explanation", "required": False, "description": "Explanation shown after answering"},
+            {"name": "scenario", "required": False, "description": "Optional scenario context for situational games"},
+            {"name": "passage", "required": False, "description": "Optional reading passage for comprehension games"},
+            {"name": "lock_type", "required": False, "description": "Optional puzzle/lock identifier (e.g. escape games)"},
+        ]
+
+        # Include only the columns actually supported by GameCSVService + engine
+        code_lower = game_code.lower()
+        include_passage = any(k in code_lower or k in category.lower() for k in ("read", "comprehension", "detective"))
+        include_scenario = any(k in code_lower or k in category.lower() for k in ("email", "inbox", "scenario", "chat", "debate", "escape"))
+        include_lock = "escape" in code_lower
+
+        headers = [c["name"] for c in required_columns] + ["difficulty", "explanation"]
+        if include_scenario:
+            headers.append("scenario")
+        if include_passage:
+            headers.append("passage")
+        if include_lock:
+            headers.append("lock_type")
+
+        row1: dict[str, str] = {
+            "question": f"Sample question 1 for {game_title}: which response best demonstrates clear communication?",
+            "option_a": "State the key point concisely with supporting context",
+            "option_b": "Avoid answering the question directly",
+            "option_c": "Use vague filler phrases without structure",
+            "option_d": "Leave out the requested action item",
+            "answer": "A",
+            "tag": category,
+            "eedi_parameter": p1,
+            "weight": "1.0",
+            "difficulty": "BEGINNER",
+            "explanation": "Clear, concise, structured communication is option A.",
+        }
+        row2: dict[str, str] = {
+            "question": f"Sample question 2 for {game_title}: how should you prioritize an urgent workplace task?",
+            "option_a": "Ignore the deadline until asked again",
+            "option_b": "Break it down, confirm impact, and communicate the timeline",
+            "option_c": "Handle low-impact items first without notice",
+            "option_d": "Stop replying to stakeholders",
+            "answer": "B",
+            "tag": category,
+            "eedi_parameter": p2,
+            "weight": "1.5",
+            "difficulty": "INTERMEDIATE",
+            "explanation": "Confirming impact and communicating clearly ensures reliable delivery.",
+        }
+        if include_scenario:
+            row1["scenario"] = "A project stakeholder asks for a quick status update before a client call."
+            row2["scenario"] = "Two deadlines overlap on the same afternoon."
+        if include_passage:
+            row1["passage"] = "Effective teams share concise updates that highlight progress, blockers, and next steps."
+            row2["passage"] = "Prioritization depends on urgency, business impact, and stakeholder expectations."
+        if include_lock:
+            row1["lock_type"] = "keypad"
+            row2["lock_type"] = "cipher"
+
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=headers, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerow(row1)
+        writer.writerow(row2)
+
+        return {
+            "gameId": str(game.get("id") or ""),
+            "gameCode": game_code,
+            "gameTitle": game_title,
+            "category": category,
+            "headers": headers,
+            "requiredColumns": required_columns,
+            "optionalColumns": [c for c in optional_columns if c["name"] in headers],
+            "validAnswers": ["A", "B", "C", "D", "0", "1", "2", "3"],
+            "validDifficulties": ["BEGINNER", "INTERMEDIATE", "ADVANCED"],
+            "difficultyAliases": DIFFICULTY_MAP,
+            "validEediParameters": effective_params,
+            "allEediParametersCount": len(valid_params_set),
+            "weightFormat": "Positive decimal number (> 0), e.g. 1.0, 1.5, 2.0",
+            "sampleRows": [row1, row2],
+            "csvContent": buf.getvalue(),
+            "filename": f"{game_code}_question_template.csv",
+        }

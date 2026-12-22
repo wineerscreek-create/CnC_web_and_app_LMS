@@ -4,6 +4,9 @@ import {
   AlertTriangle,
   Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Download,
   FileSpreadsheet,
   Gamepad2,
   Info,
@@ -77,6 +80,10 @@ export function AssignGamePanel({ onAssigned, onGoToManagement }: AssignGamePane
   const [loadingQuestionSets, setLoadingQuestionSets] = React.useState(false);
 
   const [showCsvUpload, setShowCsvUpload] = React.useState(false);
+  const [showCsvFormat, setShowCsvFormat] = React.useState(false);
+  const [csvSchema, setCsvSchema] = React.useState<any | null>(null);
+  const [loadingCsvSchema, setLoadingCsvSchema] = React.useState(false);
+  const [downloadingTemplate, setDownloadingTemplate] = React.useState(false);
   const [csvFile, setCsvFile] = React.useState<File | null>(null);
   const [csvTitle, setCsvTitle] = React.useState('');
   const [validatingCsv, setValidatingCsv] = React.useState(false);
@@ -167,6 +174,41 @@ export function AssignGamePanel({ onAssigned, onGoToManagement }: AssignGamePane
       ) || null
     );
   }, [existingAssignments, selectedGameObj, targetBatchId, requestedStartIso, requestedEndIso, dateOrderInvalid]);
+
+  const loadCsvSchema = React.useCallback(async (gameCode: string) => {
+    if (!gameCode) return;
+    setLoadingCsvSchema(true);
+    try {
+      const res = await api.get<any>(`/trainer/games/${gameCode}/csv-schema`);
+      setCsvSchema(res?.data ?? res ?? null);
+    } catch {
+      setCsvSchema(null);
+    } finally {
+      setLoadingCsvSchema(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (showCsvUpload && selectedGameCode) {
+      void loadCsvSchema(selectedGameCode);
+    }
+  }, [showCsvUpload, selectedGameCode, loadCsvSchema]);
+
+  const handleDownloadTemplate = async () => {
+    if (!selectedGameCode) return;
+    setDownloadingTemplate(true);
+    try {
+      await api.download(
+        `/trainer/games/${selectedGameCode}/csv-template`,
+        `${selectedGameCode}_question_template.csv`
+      );
+      toast.success('CSV template downloaded.');
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to download CSV template.');
+    } finally {
+      setDownloadingTemplate(false);
+    }
+  };
 
   const handleValidateCsv = async (file: File) => {
     setCsvFile(file);
@@ -434,6 +476,96 @@ export function AssignGamePanel({ onAssigned, onGoToManagement }: AssignGamePane
                 placeholder="Question Set title (optional)"
                 className="w-full px-3 py-2 text-xs rounded-lg border border-input bg-card"
               />
+
+              {/* Template Download & View Format */}
+              <div className="rounded-lg border border-border bg-muted/30 p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    className="text-xs h-8 gap-1.5"
+                    disabled={downloadingTemplate || !selectedGameCode}
+                    onClick={() => void handleDownloadTemplate()}
+                  >
+                    <Download className="size-3.5" />
+                    {downloadingTemplate ? 'Downloading...' : 'Download CSV Template'}
+                  </Button>
+                  <button
+                    type="button"
+                    onClick={() => setShowCsvFormat((v) => !v)}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-primary hover:underline"
+                  >
+                    View CSV Format
+                    {showCsvFormat ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                  </button>
+                </div>
+
+                {showCsvFormat && (
+                  <div className="pt-2 border-t border-border space-y-3 text-xs">
+                    {loadingCsvSchema ? (
+                      <p className="text-muted-foreground">Loading format for {selectedGameCode}...</p>
+                    ) : !csvSchema ? (
+                      <p className="text-muted-foreground">Unable to load schema details.</p>
+                    ) : (
+                      <>
+                        <div className="space-y-1.5">
+                          <p className="font-semibold text-heading">Required Columns</p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {(csvSchema.requiredColumns || []).map((c: any) => (
+                              <span key={c.name} title={c.description} className="rounded border border-primary/30 bg-primary/10 px-2 py-0.5 font-mono text-2xs text-primary">
+                                {c.name} *
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <p className="font-semibold text-heading">Optional Columns</p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {(csvSchema.optionalColumns || []).map((c: any) => (
+                              <span key={c.name} title={c.description} className="rounded border border-border bg-card px-2 py-0.5 font-mono text-2xs text-muted-foreground">
+                                {c.name}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="grid gap-2 sm:grid-cols-2 text-2xs text-muted-foreground">
+                          <div><strong className="text-foreground">Answer:</strong> {(csvSchema.validAnswers || []).join(', ')}</div>
+                          <div><strong className="text-foreground">Difficulty:</strong> {(csvSchema.validDifficulties || []).join(', ')}</div>
+                          <div><strong className="text-foreground">Weight:</strong> {csvSchema.weightFormat}</div>
+                          <div><strong className="text-foreground">EEDI Codes:</strong> {(csvSchema.validEediParameters || []).join(', ')}</div>
+                        </div>
+
+                        {Array.isArray(csvSchema.sampleRows) && csvSchema.sampleRows.length > 0 && (
+                          <div className="overflow-x-auto rounded-lg border border-border bg-card">
+                            <table className="w-full text-2xs text-left">
+                              <thead className="bg-muted/60 text-muted-foreground">
+                                <tr>
+                                  {(csvSchema.headers || []).slice(0, 6).map((h: string) => (
+                                    <th key={h} className="px-2 py-1.5 font-mono font-semibold whitespace-nowrap">{h}</th>
+                                  ))}
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-border">
+                                {csvSchema.sampleRows.map((sr: any, idx: number) => (
+                                  <tr key={idx}>
+                                    {(csvSchema.headers || []).slice(0, 6).map((h: string) => (
+                                      <td key={h} className="px-2 py-1.5 max-w-[160px] truncate">{sr[h]}</td>
+                                    ))}
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+
               <label className="block border-2 border-dashed border-border rounded-xl p-5 text-center cursor-pointer hover:border-primary/50">
                 <FileSpreadsheet className="size-6 mx-auto text-primary mb-1" />
                 <span className="text-xs font-medium">{csvFile ? csvFile.name : 'Select CSV file'}</span>
@@ -448,7 +580,30 @@ export function AssignGamePanel({ onAssigned, onGoToManagement }: AssignGamePane
                 />
               </label>
               {validatingCsv && <p className="text-xs text-primary text-center">Validating CSV...</p>}
-              {csvError && <p className="text-xs text-destructive">{csvError}</p>}
+              {csvError && (
+                <div className="rounded-lg border border-destructive/30 bg-destructive/10 p-2.5 text-xs text-destructive flex items-center justify-between gap-2">
+                  <span>{csvError}</span>
+                  <Button type="button" size="sm" variant="ghost" className="text-2xs h-6 px-2 shrink-0" onClick={() => void handleDownloadTemplate()}>
+                    Template
+                  </Button>
+                </div>
+              )}
+              {csvReport && (
+                <div className="space-y-2 text-xs">
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="rounded bg-muted p-2">Total: <strong>{csvReport.total_rows}</strong></div>
+                    <div className="rounded bg-emerald-500/10 p-2 text-emerald-700 dark:text-emerald-300">Valid: <strong>{csvReport.valid_count}</strong></div>
+                    <div className="rounded bg-destructive/10 p-2 text-destructive">Rejected: <strong>{csvReport.invalid_count}</strong></div>
+                  </div>
+                  {Array.isArray(csvReport.errors) && csvReport.errors.length > 0 && (
+                    <div className="max-h-32 overflow-y-auto rounded-lg border border-destructive/30 bg-destructive/10 p-2 space-y-1 text-2xs text-destructive">
+                      {csvReport.errors.map((err: any, idx: number) => (
+                        <p key={idx}>Row {err.row} [{err.column}]: {err.message}</p>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
               {csvReport?.is_valid && (
                 <Button type="button" size="sm" onClick={handleUploadAndCreateSet} disabled={uploadingCsv}>
                   {uploadingCsv ? 'Creating...' : `Create & Activate (${csvReport.valid_count} Questions)`}

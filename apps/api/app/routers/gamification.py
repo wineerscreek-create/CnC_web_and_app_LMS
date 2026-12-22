@@ -46,6 +46,11 @@ class FinishAttemptRequest(BaseModel):
     duration_seconds: int = Field(0, ge=0)
 
 
+class StartAttemptRequest(BaseModel):
+    assignment_id: str | None = None
+    assignmentId: str | None = None
+
+
 class GameEventRequest(BaseModel):
     event_type: str | None = None
     type: str | None = None
@@ -126,33 +131,19 @@ async def participant_list_games(
     category: str | None = Query(None),
     ctx: ScopeContext = StudentCtx
 ) -> dict[str, Any]:
-    """List all PUBLISHED games along with participant's personal best scores and attempts."""
-    games = await GameRepository.list_games(status="PUBLISHED", category=category)
-    from app.db.postgres import get_pg_connection
-    from uuid import UUID
+    """List ONLY games assigned to the authenticated student's batch enrollment(s).
 
+    Also returns the student's own privacy-safe Batch, College, and Global rankings.
+    Never exposes unassigned games, other batches' assignments, or other students' data.
+    """
     p_uuid = UUID(str(ctx.user_id))
     now = datetime.now(timezone.utc)
     week_start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
     ends_at = (now + timedelta(days=(6 - now.weekday()))).replace(hour=23, minute=59, second=59)
 
-    async with get_pg_connection() as conn:
-        per_game_rows = await conn.fetch(
-            """
-            SELECT game_id,
-                   COUNT(*) FILTER (WHERE UPPER(status::text) IN ('COMPLETED', 'IN_PROGRESS')) AS active_attempts,
-                   MAX(raw_score) FILTER (WHERE UPPER(status::text) = 'COMPLETED') AS best_score,
-                   COUNT(*) FILTER (WHERE UPPER(status::text) = 'COMPLETED' AND raw_score > 0) AS completed_pos_cnt,
-                   COUNT(*) FILTER (WHERE UPPER(status::text) = 'COMPLETED') AS completed_cnt,
-                   COUNT(*) FILTER (WHERE UPPER(status::text) = 'IN_PROGRESS') AS in_progress_cnt
-            FROM game_attempts
-            WHERE participant_user_id = $1
-            GROUP BY game_id
-            """,
-            p_uuid,
-        )
-        stats_by_game = {str(r["game_id"]): dict(r) for r in per_game_rows}
+    assigned_rows = await GameRepository.list_participant_assigned_games(ctx.user_id, category=category)
 
+    async with get_pg_connection() as conn:
         xp_row = await conn.fetchrow(
             """
             SELECT COALESCE(SUM(xp_earned), 0) AS total_xp,
@@ -186,64 +177,68 @@ async def participant_list_games(
             streak_days += 1
             cursor_date -= timedelta(days=1)
 
-        leaderboard_rows: list[dict[str, Any]] = []
-        if ctx.college_id:
-            lb = await conn.fetch(
-                """
-                SELECT u.id, u.name, SUM(COALESCE(ga.xp_earned, 0)) AS total_xp,
-                       MAX(ga.raw_score) FILTER (WHERE ga.status = 'COMPLETED') AS best_score
-                FROM game_attempts ga
-                JOIN users u ON u.id = ga.participant_user_id AND u.deleted_at IS NULL
-                WHERE ga.institution_id = $1
-                GROUP BY u.id, u.name
-                ORDER BY total_xp DESC, best_score DESC NULLS LAST
-                LIMIT 5
-                """,
-                UUID(str(ctx.college_id)),
-            )
-            leaderboard_rows = [
-                {
-                    "rank": idx,
-                    "participantUserId": str(r["id"]),
-                    "userId": str(r["id"]),
-                    "name": r["name"],
-                    "xp": int(r["total_xp"] or 0),
-                    "bestScore": float(r["best_score"]) if r["best_score"] is not None else None,
-                }
-                for idx, r in enumerate(lb, start=1)
-            ]
+    rankings = await GameRepository.get_student_game_rankings(ctx.user_id)
 
     items = []
-    for g in games:
-        gid = str(g["id"])
-        st = stats_by_game.get(gid)
-        # Check active assignment for participant
-        assignment = await GameRepository.get_participant_assignment(ctx.user_id, g["id"])
-        attempts_cnt = int(st["active_attempts"] or 0) if st else 0
-        best_score = float(st["best_score"]) if st and st["best_score"] is not None else None
-        max_att = assignment.get("max_attempts") or 3 if assignment else 3
-        prog = min(100, int((attempts_cnt / max_att) * 100)) if attempts_cnt > 0 else 0
-        params_list = g.get("supported_parameters") or []
-        if st and int(st["completed_pos_cnt"] or 0) > 0:
+    for r in assigned_rows:
+        gid = str(r["game_id"])
+        asgn_id = str(r["assignment_id"])
+        start_dt = r.get("start_date")
+        deadline_dt = r.get("deadline")
+        eff_status = GameRepository.resolve_effective_assignment_status(
+            r.get("assignment_status"), start_dt, deadline_dt, now=now
+        )
+        attempts_cnt = int(r.get("active_attempts") or 0)
+        finished_cnt = int(r.get("finished_attempts") or 0)
+        in_progress_cnt = int(r.get("in_progress_cnt") or 0)
+        best_score = float(r["best_score"]) if r.get("best_score") is not None else None
+        max_att = int(r.get("max_attempts") or 3)
+        attempts_remaining = max(0, max_att - finished_cnt)
+        prog = min(100, int((attempts_cnt / max_att) * 100)) if attempts_cnt > 0 and max_att > 0 else 0
+        params_list = r.get("supported_parameters") or []
+        if int(r.get("completed_pos_cnt") or 0) > 0:
             attempt_status = "COMPLETED_POSITIVE"
-        elif st and int(st["completed_cnt"] or 0) > 0:
+        elif int(r.get("completed_cnt") or 0) > 0:
             attempt_status = "COMPLETED_ZERO"
-        elif st and int(st["in_progress_cnt"] or 0) > 0:
+        elif in_progress_cnt > 0:
             attempt_status = "IN_PROGRESS"
         else:
             attempt_status = "NOT_ATTEMPTED"
 
+        # Determine playability strictly from assignment lifecycle & attempt limit
+        if in_progress_cnt > 0:
+            can_play = True
+        elif eff_status == "ACTIVE" and attempts_remaining > 0:
+            can_play = True
+        else:
+            can_play = False
+
+        if eff_status == "SCHEDULED":
+            status_label = "Upcoming"
+        elif eff_status == "ACTIVE":
+            status_label = "Active"
+        elif eff_status == "ARCHIVED":
+            status_label = "Archived"
+        else:
+            status_label = "Ended"
+
         items.append({
             "id": gid,
-            "code": g["code"],
-            "title": g["title"],
-            "description": g.get("description") or "",
-            "category": g.get("category") or "General",
-            "difficulty": g.get("difficulty") or "Medium",
-            "version": g.get("version") or "1.0.0",
-            "status": g.get("status") or "PUBLISHED",
-            "durationMinutes": g.get("duration_minutes") or 10,
-            "xpReward": g.get("xp_reward") or 100,
+            "assignmentId": asgn_id,
+            "code": r["code"],
+            "title": r["title"],
+            "description": r.get("description") or "",
+            "category": r.get("category") or "General",
+            "difficulty": "Adaptive",
+            "version": r.get("version") or "1.0.0",
+            "status": r.get("game_status") or "PUBLISHED",
+            "assignmentStatus": eff_status,
+            "assignmentStatusLabel": status_label,
+            "canPlay": can_play,
+            "hasInProgress": in_progress_cnt > 0,
+            "attemptsRemaining": attempts_remaining,
+            "durationMinutes": r.get("duration_minutes") or 10,
+            "xpReward": r.get("xp_reward") or 100,
             "skills": params_list,
             "skillsTrained": params_list,
             "supportedParameters": params_list,
@@ -251,16 +246,22 @@ async def participant_list_games(
             "attempts": attempts_cnt,
             "attemptStatus": attempt_status,
             "progressPercent": prog,
-            "isAssigned": assignment is not None,
+            "isAssigned": True,
             "assignment": {
-                "deadline": assignment["deadline"].isoformat() if assignment and assignment.get("deadline") else None,
+                "id": asgn_id,
+                "batchId": str(r["batch_id"]) if r.get("batch_id") else None,
+                "batchName": r.get("batch_name"),
+                "status": eff_status,
+                "startDate": start_dt.isoformat() if start_dt else None,
+                "deadline": deadline_dt.isoformat() if deadline_dt else None,
                 "maxAttempts": max_att,
-                "notes": assignment.get("notes"),
-            } if assignment else None,
-            "config": g.get("config") or {},
+                "passScore": float(r["pass_score"]) if r.get("pass_score") is not None else None,
+                "notes": r.get("notes"),
+            },
+            "config": r.get("config") or {},
         })
 
-    categories = sorted(list({g.get("category") for g in games if g.get("category")}))
+    categories = sorted(list({r.get("category") for r in assigned_rows if r.get("category")}))
 
     # Badges for participant
     from app.routers.student import _earned_badges
@@ -286,7 +287,9 @@ async def participant_list_games(
                 "endsAt": ends_at.isoformat(),
             },
             "badges": badges,
-            "leaderboard": leaderboard_rows,
+            "rankings": rankings,
+            # Privacy: never expose other students' leaderboard rows
+            "leaderboard": [],
         }
     }
 
@@ -309,9 +312,19 @@ async def participant_get_game(
         raise RoleForbidden("This game is not currently published.")
 
     qset = await GameRepository.get_active_question_set(g["id"])
-    assignment = await GameRepository.get_participant_assignment(ctx.user_id, g["id"])
-    history = await GameRepository.get_participant_game_history(ctx.user_id, limit=10)
+    assignment = await GameRepository.get_participant_any_assignment(ctx.user_id, g["id"])
+    history = await GameRepository.get_participant_game_history(ctx.user_id, limit=20)
     game_history = [h for h in history if str(h["game_id"]) == str(g["id"])]
+
+    if not assignment and not game_history and ctx.role == "STUDENT":
+        raise ScopeForbidden("This game is not assigned to your batch.")
+
+    eff_status = (
+        GameRepository.resolve_effective_assignment_status(
+            assignment.get("status"), assignment.get("start_date"), assignment.get("deadline")
+        )
+        if assignment else None
+    )
 
     # Dynamic indicator metadata and rubric instructions
     indicator_codes = g.get("supported_parameters") or []
@@ -391,6 +404,8 @@ async def participant_get_game(
                 "totalQuestions": qset["total_questions"],
             } if qset else None,
             "isAssigned": assignment is not None,
+            "assignmentStatus": eff_status,
+            "canPlay": eff_status == "ACTIVE" if eff_status else False,
             "assignment": assignment,
             "instructions": instructions,
             "attemptsCount": len(game_history),
@@ -415,9 +430,10 @@ async def participant_get_instructions(
 @router.post("/student/games/{game_id}/start")
 async def participant_start_attempt(
     game_id: str,
+    payload: StartAttemptRequest | None = None,
     ctx: ScopeContext = StudentCtx
 ) -> dict[str, Any]:
-    """Initialize a game attempt, enforce assignment limits, and return the first adaptive question."""
+    """Initialize a game attempt, strictly enforcing batch assignment ownership, timeline, and limits."""
     try:
         g = await GameRepository.get_game_by_id(game_id)
     except Exception:
@@ -426,13 +442,29 @@ async def participant_start_attempt(
     if not g:
         raise NotFound(f"Game '{game_id}' not found.")
 
-    # 1. Resolve participant assignment first
-    assignment = await GameRepository.get_participant_assignment(ctx.user_id, g["id"])
+    requested_asgn_id = (payload.assignment_id or payload.assignmentId) if payload else None
 
-    # 2. Check for an existing IN_PROGRESS attempt to resume
+    # 1. Resolve assignment strictly within the student's verified batch enrollment(s)
+    if requested_asgn_id:
+        assignment = await GameRepository.get_participant_assignment_by_id(
+            ctx.user_id, requested_asgn_id, g["id"]
+        )
+        if not assignment:
+            raise ScopeForbidden("This game assignment is not available for your batch.")
+    else:
+        assignment = await GameRepository.get_participant_assignment(ctx.user_id, g["id"])
+
+    # 2. Check for an existing IN_PROGRESS attempt to resume (safe even after assignment ends)
     past_attempts = await GameRepository.get_participant_game_history(ctx.user_id, limit=50)
     game_attempts = [a for a in past_attempts if str(a.get("game_id")) == str(g["id"])]
-    in_progress = next((a for a in game_attempts if a.get("status") == "IN_PROGRESS"), None)
+    if requested_asgn_id:
+        in_progress = next(
+            (a for a in game_attempts if a.get("status") == "IN_PROGRESS" and str(a.get("assignment_id")) == str(requested_asgn_id)),
+            None,
+        )
+    else:
+        in_progress = next((a for a in game_attempts if a.get("status") == "IN_PROGRESS"), None)
+
     if in_progress:
         qset = await GameRepository.get_question_set_by_id(in_progress["question_set_id"])
         first_question = await GameEngine.get_next_question(in_progress["id"])
@@ -443,6 +475,7 @@ async def participant_start_attempt(
                 "gameId": str(g["id"]),
                 "gameCode": g["code"],
                 "gameTitle": g["title"],
+                "assignmentId": str(in_progress["assignment_id"]) if in_progress.get("assignment_id") else None,
                 "questionSetId": str(qset["id"]) if qset else None,
                 "livesRemaining": in_progress["lives_remaining"],
                 "currentDifficulty": in_progress["current_difficulty"],
@@ -454,42 +487,38 @@ async def participant_start_attempt(
             }
         }
 
-    # 3. Check attempt limit for assignment (only completed / finalized attempts count)
-    if assignment:
-        matching_finished = [
-            a for a in past_attempts
-            if str(a.get("assignment_id")) == str(assignment["id"]) and a.get("status") in ("COMPLETED", "FAILED", "TIMED_OUT")
-        ]
-        if len(matching_finished) >= assignment["max_attempts"]:
-            raise ValidationError(f"Maximum attempt limit ({assignment['max_attempts']}) reached for this assignment.")
-    else:
-        # Block new starts if participant's batch has an ENDED/SCHEDULED assignment for this game (no ACTIVE)
-        async with get_pg_connection() as conn:
-            blocked_status = await conn.fetchval(
-                """
-                SELECT ga.status FROM game_assignments ga
-                WHERE ga.game_id = $2
-                  AND ga.status IN ('ENDED', 'SCHEDULED')
-                  AND ga.batch_id IN (
-                      SELECT e.batch_id FROM enrollments e
-                      WHERE e.participant_user_id = $1 AND e.batch_id IS NOT NULL
-                        AND e.enrollment_status IN ('ACTIVE','PENDING')
-                      UNION
-                      SELECT sp.batch_id FROM student_profiles sp
-                      WHERE sp.user_id = $1 AND sp.batch_id IS NOT NULL
-                  )
-                ORDER BY ga.created_at DESC LIMIT 1
-                """,
-                UUID(str(ctx.user_id)), g["id"],
+    # 3. No IN_PROGRESS attempt: enforce strict assignment existence, status, and timeline window
+    if not assignment:
+        any_asgn = await GameRepository.get_participant_any_assignment(ctx.user_id, g["id"])
+        if any_asgn:
+            eff = GameRepository.resolve_effective_assignment_status(
+                any_asgn.get("status"), any_asgn.get("start_date"), any_asgn.get("deadline")
             )
-            if blocked_status == "ENDED":
-                raise ValidationError("This game assignment has ended and is no longer accepting new attempts.")
-            if blocked_status == "SCHEDULED":
+            if eff == "SCHEDULED":
                 raise ValidationError("This game assignment has not started yet.")
+            if eff in ("ENDED", "ARCHIVED"):
+                raise ValidationError("This game assignment has ended and is no longer accepting new attempts.")
+        raise ScopeForbidden("This game is not assigned to your batch.")
 
-    # 4. Authoritative question set resolution: priority to assignment.question_set_id
+    eff_status = GameRepository.resolve_effective_assignment_status(
+        assignment.get("status"), assignment.get("start_date"), assignment.get("deadline")
+    )
+    if eff_status == "SCHEDULED":
+        raise ValidationError("This game assignment has not started yet.")
+    if eff_status in ("ENDED", "ARCHIVED"):
+        raise ValidationError("This game assignment has ended and is no longer accepting new attempts.")
+
+    # 4. Enforce attempt limit strictly for this assignment
+    matching_finished = [
+        a for a in past_attempts
+        if str(a.get("assignment_id")) == str(assignment["id"]) and a.get("status") in ("COMPLETED", "FAILED", "TIMED_OUT")
+    ]
+    if len(matching_finished) >= assignment["max_attempts"]:
+        raise ValidationError(f"Maximum attempt limit ({assignment['max_attempts']}) reached for this assignment.")
+
+    # 5. Authoritative question set resolution: priority to assignment.question_set_id
     qset = None
-    if assignment and assignment.get("question_set_id"):
+    if assignment.get("question_set_id"):
         qset = await GameRepository.get_question_set_by_id(assignment["question_set_id"])
         if not qset:
             raise NotFound("Assigned question set could not be found.")
@@ -507,7 +536,7 @@ async def participant_start_attempt(
         game_id=g["id"],
         question_set_id=qset["id"],
         participant_id=ctx.user_id,
-        assignment_id=assignment["id"] if assignment else None,
+        assignment_id=assignment["id"],
         institution_id=ctx.college_id,
         department_id=ctx.department_id
     )
@@ -521,6 +550,7 @@ async def participant_start_attempt(
             "gameId": str(g["id"]),
             "gameCode": g["code"],
             "gameTitle": g["title"],
+            "assignmentId": str(assignment["id"]),
             "questionSetId": str(qset["id"]),
             "livesRemaining": attempt["lives_remaining"],
             "currentDifficulty": attempt["current_difficulty"],
@@ -731,6 +761,38 @@ async def trainer_validate_csv(
         "success": True,
         "data": report
     }
+
+
+@router.get("/trainer/games/{game_id}/csv-schema")
+async def trainer_get_game_csv_schema(
+    game_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    """Return game-specific CSV schema, valid values, and 2 sample rows."""
+    g = await GameRepository.get_game_by_id(game_id) or await GameRepository.get_game_by_code(game_id)
+    if not g:
+        raise NotFound(f"Game '{game_id}' not found.")
+    schema = await GameCSVService.get_template_schema(g)
+    schema.pop("csvContent", None)
+    return {"success": True, "data": schema}
+
+
+@router.get("/trainer/games/{game_id}/csv-template")
+async def trainer_download_game_csv_template(
+    game_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> StreamingResponse:
+    """Download a validator-compatible CSV template tailored to the selected game."""
+    g = await GameRepository.get_game_by_id(game_id) or await GameRepository.get_game_by_code(game_id)
+    if not g:
+        raise NotFound(f"Game '{game_id}' not found.")
+    schema = await GameCSVService.get_template_schema(g)
+    csv_bytes = schema["csvContent"].encode("utf-8")
+    return StreamingResponse(
+        io.BytesIO(csv_bytes),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{schema["filename"]}"'},
+    )
 
 
 @router.post("/trainer/games/{game_id}/questions/csv")
