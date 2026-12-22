@@ -37,7 +37,7 @@ export default function ContactPage() {
     <div className="mx-auto max-w-[880px] px-5 py-12 animate-enter space-y-6">
       <div>
         <h1 className="font-heading font-black text-3xl sm:text-4xl tracking-tight text-heading">
-          Contact &amp; Assistance
+          Contact Support &amp; Institutional Sales
         </h1>
         <p className="mt-2 text-sm sm:text-base leading-relaxed text-muted-foreground">
           SkillSharp is operated in coordination with your institution. Support operates through your college’s program office, which manages cohorts and batches directly.

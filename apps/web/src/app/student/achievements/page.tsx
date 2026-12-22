@@ -19,7 +19,7 @@ export default function AchievementsPage() {
       {(data) => (
         <div className="space-y-6">
           <PageHeader
-            title="Milestone Achievements"
+            title="Credentials &amp; Badges"
             description="Competency badges earned through verified assessment milestones and objective practice criteria."
           />
 

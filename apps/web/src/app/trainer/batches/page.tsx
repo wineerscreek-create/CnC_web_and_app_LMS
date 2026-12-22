@@ -28,7 +28,7 @@ export default function TrainerBatchesPage() {
       {(rows) => (
         <>
           <PageHeader
-            title="My Batches"
+            title="Assigned Cohorts"
             description="The batches you are assigned to. Anything else is refused by the server, not just hidden."
           />
 

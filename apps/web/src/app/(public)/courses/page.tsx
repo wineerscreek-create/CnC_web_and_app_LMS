@@ -29,7 +29,7 @@ export default function CoursesPage() {
             Structured Curriculum
           </Badge>
           <h1 className="mt-4 font-heading font-black text-4xl sm:text-5xl text-heading tracking-tight max-w-[700px]">
-            Explore Employability Programs
+            Employability &amp; Career-Readiness Courses
           </h1>
           <p className="mt-4 max-w-[620px] text-base leading-relaxed text-muted-foreground">
             Every program is an outcome-driven path: structured modules, real-world practice, and

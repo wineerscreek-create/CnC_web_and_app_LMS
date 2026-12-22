@@ -203,7 +203,7 @@ export default function AdminGamesPage() {
       className="min-h-full rounded-2xl p-4 sm:p-6 space-y-6"
     >
       <PageHeader
-        title="Institution Games & Analytics"
+        title="Simulation Analytics"
         description="Monitor campus-wide cognitive skill development and inspect individual participant attempt history."
         actions={
           <Badge tone="indigo" dot>

@@ -379,7 +379,7 @@ export default function AdminDepartmentsPage() {
       className="min-h-full rounded-2xl p-4 sm:p-6"
     >
       <PageHeader
-        title="Departments & batches"
+        title="Departments &amp; Cohorts"
         description="The institution's structure. Creating a department does not touch anyone's data until you assign people to it."
         actions={
           <>

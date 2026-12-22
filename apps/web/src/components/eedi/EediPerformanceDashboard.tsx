@@ -119,8 +119,8 @@ export function EediPerformanceDashboard({ mode }: { mode: 'super-admin' | 'admi
     <div className="space-y-6">
       <PageHeader
         eyebrow={isSuper ? 'Super Admin Intelligence' : 'Institution Intelligence'}
-        title={isSuper ? 'Platform EEDI Performance Dashboard' : 'Institution EEDI Performance Dashboard'}
-        description="Aggregated 8-pillar employability analytics, evaluation completion, coverage, and read-only student performance."
+        title={isSuper ? 'EEDI Benchmarks' : 'Competency Index (EEDI)'}
+        description="Aggregated 8-pillar, 102-parameter employability analytics, evaluation completion, coverage, and read-only learner performance."
         actions={
           <Button
             size="sm"

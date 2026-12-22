@@ -8,6 +8,7 @@ import { SkillSharpBrandIntro, replaySkillSharpIntro } from '@/components/intro/
 export default function IntroPage() {
   return (
     <div className="relative min-h-screen w-full bg-[#020510] text-[#eef4ff] overflow-hidden">
+      <h1 className="sr-only">Platform Overview &amp; Brand Introduction</h1>
       <SkillSharpBrandIntro forceShow />
 
       {/* Floating navigation controls for direct URL access */}

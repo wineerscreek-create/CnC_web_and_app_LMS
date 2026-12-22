@@ -19,7 +19,7 @@ const PRINCIPLES = [
   {
     icon: Users,
     title: 'Institutional Consistency',
-    body: '98 standardized evaluation parameters across seven core pillars ensure a score of "8 out of 10" represents the exact same high competency across all departments.',
+    body: '102 standardized evaluation parameters across 8 pillars (7 core dimensions plus Interview readiness) ensure consistent competency scoring across every department.',
   },
   {
     icon: ShieldCheck,
@@ -38,7 +38,7 @@ export default function AboutPage() {
             About SkillSharp — Campus to Corporate
           </span>
           <h1 className="mt-4 font-heading text-3xl sm:text-5xl font-extrabold tracking-tight text-heading">
-            Employability Treated as a Core Discipline
+            About SkillSharp &amp; Winners Creek LMS
           </h1>
           <p className="mt-4 text-base sm:text-lg leading-relaxed text-muted-foreground">
             SkillSharp (Campus to Corporate) is an elite career-development and soft-skills platform that runs alongside academic degrees. While marks and academic attendance stay within your university record, SkillSharp cultivates what determines hiring outcomes: confidence, structured communication, teamwork, executive presence, and professional problem solving.

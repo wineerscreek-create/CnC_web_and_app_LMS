@@ -18,7 +18,7 @@ export default function PrivacyPolicyPage() {
           <ShieldCheck className="size-3.5 text-accent" /> Privacy &amp; Data Protection
         </div>
         <h1 className="font-heading text-3xl sm:text-4xl font-extrabold text-heading">
-          Privacy Policy
+          Privacy Policy &amp; Data Protection
         </h1>
         <p className="mt-2 text-sm text-muted-foreground">
           Last updated: November 2026 · Winners Creek LMS &amp; SkillSharp Platforms

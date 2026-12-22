@@ -26,7 +26,7 @@ export default function AnnouncementsPage() {
   return (
     <div className="mx-auto max-w-[920px] px-5 py-12 animate-enter">
       <h1 className="font-heading text-3xl font-bold tracking-tight text-heading">
-        Announcements
+        Platform Announcements &amp; Program Notices
       </h1>
       <p className="mt-3 text-base sm:text-lg text-muted-foreground">
         Public notices from the programme office. Batch-specific notices appear inside your portal.

@@ -79,7 +79,7 @@ export default function CareersPage() {
       <div>
         <span className="text-xs font-bold uppercase tracking-wider text-primary">About Us · Careers</span>
         <h1 className="mt-1 font-heading text-3xl sm:text-4xl font-bold text-heading">
-          Join the SkillSharp Team
+          Careers at SkillSharp
         </h1>
         <p className="mt-2 text-sm text-muted-foreground max-w-2xl">
           Explore open positions across engineering, employability training, curriculum design, and operations.

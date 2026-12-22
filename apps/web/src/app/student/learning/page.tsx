@@ -31,7 +31,7 @@ export default function MyLearningPage() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="My Learning"
+        title="Enrolled Courses"
         description="Your enrolled programs structured according to your career readiness pathway."
       />
 

@@ -143,7 +143,7 @@ function TrainerGamesTwoTabContent() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Games"
+        title="Skill Simulations"
         description="Assign game challenges to batches and manage every assignment independently."
       />
 

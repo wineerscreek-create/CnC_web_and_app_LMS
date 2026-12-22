@@ -123,7 +123,7 @@ export default function CoursePlayerPage() {
           <div className="space-y-6">
             <PageHeader
               breadcrumbs={[
-                { label: 'My Learning', href: '/student/learning' },
+                { label: 'Enrolled Courses', href: '/student/learning' },
                 { label: course.title },
               ]}
               title={course.title}

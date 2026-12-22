@@ -150,7 +150,7 @@ export default function TrainerStudentsPage() {
   return (
     <>
       <PageHeader
-        title="Participants"
+        title="Learners"
         description="Everyone in your assigned batches, with the attendance and readiness you can act on."
       />
 

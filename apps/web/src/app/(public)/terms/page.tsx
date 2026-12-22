@@ -18,7 +18,7 @@ export default function TermsOfServicePage() {
           <Scale className="size-3.5 text-accent" /> Legal Agreement
         </div>
         <h1 className="font-heading text-3xl sm:text-4xl font-extrabold text-heading">
-          Terms of Service
+          Terms of Service &amp; Academic Integrity
         </h1>
         <p className="mt-2 text-sm text-muted-foreground">
           Effective: November 2026 · Winners Creek LMS

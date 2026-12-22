@@ -43,7 +43,7 @@ export default function FAQPage() {
           <HelpCircle className="size-3.5 text-accent" /> Frequently Asked Questions
         </div>
         <h1 className="font-heading text-3xl sm:text-4xl font-extrabold text-heading">
-          Answers &amp; Platform Support
+          Frequently Asked Questions &amp; Platform Support
         </h1>
         <p className="mt-2 text-sm text-muted-foreground">
           Find answers to common questions regarding learning paths, completion requirements, and feedback.

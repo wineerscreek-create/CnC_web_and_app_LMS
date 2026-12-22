@@ -173,7 +173,7 @@ export default function GamesPage() {
           return (
             <>
               <PageHeader
-                title="Interactive Skill Games"
+                title="Skill Simulations"
                 description="Games assigned to your batch, linked to verified EEDI competencies."
                 actions={
                   <div className="flex items-center gap-2">

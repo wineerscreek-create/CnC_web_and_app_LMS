@@ -24,7 +24,7 @@ export default function PublicTrainersPage() {
             Institutional Faculty
           </Badge>
           <h1 className="mt-4 font-heading font-black text-4xl sm:text-5xl text-heading tracking-tight max-w-[700px]">
-            Expert Mentors &amp; Certified Trainers
+            Certified Trainers &amp; Industry Faculty
           </h1>
           <p className="mt-4 max-w-[640px] text-base leading-relaxed text-muted-foreground">
             Dedicated academic trainers evaluate performance across objective rubrics and evidence-backed assessments, providing targeted mentorship to build career readiness.

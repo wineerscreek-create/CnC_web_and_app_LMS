@@ -235,10 +235,10 @@ export default function HomePage() {
           <div className="mt-8 grid gap-12 lg:grid-cols-[1.15fr_0.85fr] lg:items-center">
             {/* Left Hero Typography & Actions */}
             <div>
-              <h1 className="font-heading text-4xl sm:text-6xl lg:text-[68px] font-extrabold tracking-tight text-heading leading-[1.08]">
-                From Campus <br />
+              <h1 className="font-heading text-4xl sm:text-6xl lg:text-[64px] font-extrabold tracking-tight text-heading leading-[1.08]">
+                Campus-to-Corporate{' '}
                 <span className="inline-block relative">
-                  to Corporate.
+                  Employability &amp; Skills Platform
                   <span className="absolute left-0 bottom-2 w-full h-[6px] bg-accent/35 -z-10 rounded-full" />
                 </span>
               </h1>
@@ -556,7 +556,7 @@ export default function HomePage() {
         </div>
       </section>
 
-      {/* ------------------------------------------------------------------ 5. SEVEN PILLARS OF READINESS (CLEAN GRID) */}
+      {/* ------------------------------------------------------------------ 5. EEDI 8 PILLARS / 102 PARAMETERS */}
       <section className="px-6 relative">
         <div className="mx-auto max-w-[1240px]">
           <ScrollReveal3D className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
@@ -565,15 +565,15 @@ export default function HomePage() {
                 <Sparkles className="size-3.5 text-accent" /> Competency Framework
               </div>
               <h2 className="mt-3 font-heading text-3xl sm:text-4xl font-extrabold text-heading">
-                The Seven Pillars of Career &amp; Professional Readiness
+                The 8 Pillars &amp; 102 Parameters of Career Readiness
               </h2>
               <p className="mt-3 text-base text-muted-foreground leading-relaxed">
-                Objective competency framework mapped directly to the EEDI evaluation engine. Measured across structured rubrics, cognitive simulations, and expert faculty assessments.
+                Objective competency framework mapped directly to the EEDI evaluation engine (7 core dimensions plus Interview readiness, totaling 102 measurable parameters across structured rubrics, cognitive simulations, and expert faculty assessments).
               </p>
             </div>
             <div className="flex items-center gap-2">
               <Badge tone="mustard" className="text-xs font-mono py-1 px-3">
-                7 Core Dimensions
+                8 Pillars · 102 Parameters
               </Badge>
             </div>
           </ScrollReveal3D>
@@ -691,7 +691,7 @@ export default function HomePage() {
               {
                 num: '01',
                 title: 'Discover & Assess',
-                desc: 'Baseline diagnostic across the 7 competency pillars to pinpoint strengths and initial capability gaps.',
+                desc: 'Baseline diagnostic across the 8 competency pillars and 102 parameters to pinpoint strengths and initial capability gaps.',
                 deliverable: 'Diagnostic Baseline Report',
               },
               {

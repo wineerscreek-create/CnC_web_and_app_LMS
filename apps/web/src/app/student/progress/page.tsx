@@ -283,7 +283,7 @@ export default function ProgressPage() {
           <div className="space-y-8">
             {/* Header with Download CTA */}
             <PageHeader
-              title="Participant Learning & Progress Analytics"
+              title="Learning Analytics"
               description="Dynamic multi-course performance tracking, authentic attendance analytics, and comprehensive 7-pillar EEDI evaluation."
               actions={
                 <Button

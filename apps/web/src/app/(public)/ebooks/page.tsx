@@ -49,7 +49,7 @@ export default function PublicEbooksPage() {
             </Badge>
           </div>
           <h1 className="mt-4 font-serif heading-hero text-heading max-w-[700px]">
-            Explore SkillSharp eBooks
+            Digital Learning Resources &amp; Career eBooks
           </h1>
           <p className="mt-4 max-w-[640px] text-base sm:text-lg leading-relaxed text-muted-foreground">
             Read verified handbooks, technical interview roadmaps, and college syllabus guides published

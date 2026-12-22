@@ -9,7 +9,16 @@ import { OfflineProvider } from '@/context/OfflineContext';
 import { PWARegister } from '@/components/pwa/PWARegister';
 import '@/styles/globals.css';
 
+const rawSiteUrl = (process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000').replace(/\/+$/, '');
+let resolvedMetadataBase: URL | undefined;
+try {
+  resolvedMetadataBase = new URL(rawSiteUrl);
+} catch {
+  resolvedMetadataBase = undefined;
+}
+
 export const metadata: Metadata = {
+  ...(resolvedMetadataBase ? { metadataBase: resolvedMetadataBase } : {}),
   title: {
     default: 'SkillSharp — Campus to Corporate',
     template: '%s · SkillSharp',

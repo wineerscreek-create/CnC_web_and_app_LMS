@@ -91,7 +91,7 @@ export default function BulkImportPage() {
       className="min-h-full rounded-2xl p-4 sm:p-6"
     >
       <PageHeader
-        title="Bulk import"
+        title="Data Import (CSV)"
         description="Every row is validated before it commits. Valid rows are imported; rejected rows come back with the exact reason."
       />
 

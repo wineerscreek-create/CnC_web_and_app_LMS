@@ -148,7 +148,7 @@ export default function ServicesPage() {
         <div>
           <span className="text-xs font-bold uppercase tracking-wider text-primary">SkillSharp Services</span>
           <h1 className="mt-1 font-heading text-3xl sm:text-4xl font-bold text-heading">
-            AI Tools, Document Studio &amp; Custom Services
+            AI Career Tools, Document Studio &amp; Professional Services
           </h1>
           <p className="mt-2 text-sm text-muted-foreground max-w-2xl">
             Access SkillSharp&apos;s integrated AI career tools, instant document converters, or request custom training, software, and AI engineering services.

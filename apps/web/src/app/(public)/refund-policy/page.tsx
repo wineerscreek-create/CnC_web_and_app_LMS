@@ -18,7 +18,7 @@ export default function RefundPolicyPage() {
           <RotateCcw className="size-3.5 text-accent" /> Billing &amp; Enrollment Policies
         </div>
         <h1 className="font-heading text-3xl sm:text-4xl font-extrabold text-heading">
-          Refund Policy
+          Refund &amp; Billing Policy
         </h1>
         <p className="mt-2 text-sm text-muted-foreground">
           Applicable for direct paid student enrollments and certified programs · Winners Creek LMS

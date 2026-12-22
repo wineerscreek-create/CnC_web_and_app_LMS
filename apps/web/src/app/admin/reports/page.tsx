@@ -85,7 +85,7 @@ export default function AdminReportsPage() {
       className="min-h-full rounded-2xl p-4 sm:p-6"
     >
       <PageHeader
-        title="Reports & analytics"
+        title="Reports &amp; Exports"
         description="The report catalogue is a matrix: a family, a time grain and an entity. Pick one combination and export it."
         actions={
           <Button variant="secondary" size="sm" onClick={jobs.refetch}>

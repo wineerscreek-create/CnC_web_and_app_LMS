@@ -124,7 +124,7 @@ export default function StudentSettingsPage() {
       {(data) => (
         <div className="mx-auto max-w-[760px]">
           <PageHeader
-            title="Settings"
+            title="Account Settings"
             description="Notifications, appearance, privacy and the devices signed in to your account."
           />
 

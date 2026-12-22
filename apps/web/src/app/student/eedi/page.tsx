@@ -69,7 +69,7 @@ export default function StudentEediPage() {
     <div className="space-y-6">
       <PageHeader
         eyebrow="Employability Intelligence"
-        title="My EEDI Performance"
+        title="Competency Index (EEDI)"
         description="Your verified employability readiness across 8 pillars and 102 registered parameters."
         actions={
           <div className="flex flex-wrap items-center gap-2">

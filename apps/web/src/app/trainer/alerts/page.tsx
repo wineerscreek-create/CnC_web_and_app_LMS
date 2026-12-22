@@ -43,7 +43,7 @@ export default function TrainerAlertsPage() {
   return (
     <>
       <PageHeader
-        title="Alerts"
+        title="Action Alerts"
         description="Raised automatically when a pillar score falls below the institution's threshold. Resolving one records what you did about it."
       />
 

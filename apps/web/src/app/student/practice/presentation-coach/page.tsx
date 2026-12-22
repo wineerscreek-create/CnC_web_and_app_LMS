@@ -410,7 +410,7 @@ export default function PresentationCoachPage() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="AI Presentation Simulator"
+        title="AI Presentation Coach"
         description="Rehearse live slide presentations with real-time speech analytics, pacing cadence, filler-word diagnostics, and EEDI communication evaluation."
         actions={
           <Button asChild variant="secondary" size="sm">

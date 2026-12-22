@@ -68,7 +68,7 @@ export default function TrainerReportsPage() {
   return (
     <>
       <PageHeader
-        title="Reports"
+        title="Analytics &amp; Exports"
         description="Exports are generated as a background job and delivered through a private, expiring link."
         actions={
           <Button variant="secondary" size="sm" onClick={jobs.refetch}>

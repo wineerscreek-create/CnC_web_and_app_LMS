@@ -43,7 +43,7 @@ export default function TestimonialsPage() {
           <Sparkles className="size-3.5 text-accent" /> Verified Student &amp; Partner Voices
         </div>
         <h1 className="font-heading text-3xl sm:text-5xl font-extrabold text-heading">
-          What People Say About Winners Creek
+          Learner Success Stories &amp; Institutional Testimonials
         </h1>
         <p className="mt-3 text-base text-muted-foreground leading-relaxed">
           Authentic testimonials from students, institutional leadership, and enterprise recruiters sharing their transformative journey.

@@ -390,7 +390,7 @@ function StudentPaymentsContent() {
         <ImageHero
           image="/images/backgrounds/payments.webp"
           imageAlt="Fintech Security and Transaction Ledger"
-          title="Billing, Payments &amp; Subscriptions"
+          title="Billing &amp; Invoices"
           subtitle="Manage active 3-day course free trials, verify UPI transactions, and download official tax receipts."
           badge={
             <Badge tone="success" className="flex items-center gap-1.5 bg-primary/20 text-foreground border-border">

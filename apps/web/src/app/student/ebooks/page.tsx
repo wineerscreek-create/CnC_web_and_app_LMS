@@ -63,7 +63,7 @@ export default function StudentEbooksPage() {
       />
 
       <PageHeader
-        title="Digital Library & E-Books"
+        title="Resource Library"
         description="Curated learning materials, interview guides, and technical references for your career preparation."
         actions={
           <div className="flex items-center gap-2">
@@ -197,7 +197,7 @@ export default function StudentEbooksPage() {
         return (
           <>
             <PageHeader
-              title="Digital Library & E-Books"
+              title="Resource Library"
               description="Curated learning materials, interview guides, and technical references for your career preparation."
               actions={
                 <div className="flex items-center gap-2">
