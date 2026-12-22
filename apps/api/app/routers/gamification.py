@@ -11,13 +11,15 @@ from datetime import datetime, timezone, timedelta
 from typing import Any
 from uuid import UUID
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.authz.audit import write_audit
 from app.authz.context import ScopeContext
 from app.authz.guards import require_role
 from app.authz.roles import Role
 from app.core.errors import AppError, Conflict, NotFound, RoleForbidden, ScopeForbidden, ValidationError
-from app.repositories.game_repo import GameRepository
+from app.repositories.game_repo import GameRepository, VALID_ASSIGNMENT_STATUSES
 from app.services.game_csv_service import GameCSVService
 from app.services.game_engine import GameEngine
 from app.db.postgres import get_pg_connection
@@ -59,12 +61,45 @@ class GameAssignmentRequest(BaseModel):
     batchIds: list[str] | None = None
     question_set_id: str | None = None
     questionSetId: str | None = None
+    start_date: str | None = None
+    startDate: str | None = None
     deadline: str | None = None
     dueDate: str | None = None
     max_attempts: int = Field(3, ge=1, le=20)
+    pass_score: float | None = Field(None, ge=0, le=100)
+    passScore: float | None = Field(None, ge=0, le=100)
     notes: str | None = None
     eedi_config: dict[str, Any] | None = None
     eediConfig: dict[str, Any] | None = None
+
+
+class UpdateGameAssignmentRequest(BaseModel):
+    startDate: str | None = None
+    start_date: str | None = None
+    deadline: str | None = None
+    dueDate: str | None = None
+    maxAttempts: int | None = Field(None, ge=1, le=20)
+    max_attempts: int | None = Field(None, ge=1, le=20)
+    passScore: float | None = Field(None, ge=0, le=100)
+    pass_score: float | None = Field(None, ge=0, le=100)
+    notes: str | None = None
+    questionSetId: str | None = None
+    question_set_id: str | None = None
+    status: str | None = None
+
+
+class GameFeedbackRequest(BaseModel):
+    attempt_id: str | None = None
+    attemptId: str | None = None
+    overall_rating: int | None = Field(None, ge=1, le=5)
+    overallRating: int | None = Field(None, ge=1, le=5)
+    difficulty: str = Field(..., description="Easy, Moderate, or Difficult")
+    question_quality_rating: int | None = Field(None, ge=1, le=5)
+    questionQualityRating: int | None = Field(None, ge=1, le=5)
+    time_management: str | None = Field(None, description="Sufficient or Insufficient")
+    timeManagement: str | None = Field(None, description="Sufficient or Insufficient")
+    written_feedback: str | None = Field(None, max_length=2000)
+    writtenFeedback: str | None = Field(None, max_length=2000)
 
 
 class UpdateGameStatusRequest(BaseModel):
@@ -427,6 +462,30 @@ async def participant_start_attempt(
         ]
         if len(matching_finished) >= assignment["max_attempts"]:
             raise ValidationError(f"Maximum attempt limit ({assignment['max_attempts']}) reached for this assignment.")
+    else:
+        # Block new starts if participant's batch has an ENDED/SCHEDULED assignment for this game (no ACTIVE)
+        async with get_pg_connection() as conn:
+            blocked_status = await conn.fetchval(
+                """
+                SELECT ga.status FROM game_assignments ga
+                WHERE ga.game_id = $2
+                  AND ga.status IN ('ENDED', 'SCHEDULED')
+                  AND ga.batch_id IN (
+                      SELECT e.batch_id FROM enrollments e
+                      WHERE e.participant_user_id = $1 AND e.batch_id IS NOT NULL
+                        AND e.enrollment_status IN ('ACTIVE','PENDING')
+                      UNION
+                      SELECT sp.batch_id FROM student_profiles sp
+                      WHERE sp.user_id = $1 AND sp.batch_id IS NOT NULL
+                  )
+                ORDER BY ga.created_at DESC LIMIT 1
+                """,
+                UUID(str(ctx.user_id)), g["id"],
+            )
+            if blocked_status == "ENDED":
+                raise ValidationError("This game assignment has ended and is no longer accepting new attempts.")
+            if blocked_status == "SCHEDULED":
+                raise ValidationError("This game assignment has not started yet.")
 
     # 4. Authoritative question set resolution: priority to assignment.question_set_id
     qset = None
@@ -788,6 +847,13 @@ async def trainer_assign_game(
         raise ValidationError("Only published games can be assigned to batches.")
 
     trainer_uuid = UUID(str(ctx.user_id))
+    sd = payload.start_date or payload.startDate
+    sd_parsed = None
+    if sd:
+        try:
+            sd_parsed = datetime.fromisoformat(str(sd).replace("Z", "+00:00"))
+        except Exception:
+            sd_parsed = None
     dl = payload.deadline or payload.dueDate
     dl_parsed = None
     if dl:
@@ -795,7 +861,10 @@ async def trainer_assign_game(
             dl_parsed = datetime.fromisoformat(str(dl).replace("Z", "+00:00"))
         except Exception:
             dl_parsed = None
+    if sd_parsed and dl_parsed and dl_parsed < sd_parsed:
+        raise ValidationError("End date/deadline cannot be earlier than start date.")
 
+    ps_val = payload.pass_score if payload.pass_score is not None else payload.passScore
     eedi_cfg = payload.eedi_config or payload.eediConfig or {}
     created_assignments = []
 
@@ -825,27 +894,31 @@ async def trainer_assign_game(
             if not is_assigned and ctx.role != "SUPER_ADMIN":
                 raise ScopeForbidden(f"Trainer is not actively assigned to batch '{batch_row['name']}'.")
 
-            # Check duplicate active assignment
-            existing = await conn.fetchval(
-                "SELECT 1 FROM game_assignments WHERE game_id = $1 AND batch_id = $2 AND status = 'ACTIVE'",
-                g["id"], batch_uuid
-            )
-            if existing:
+            try:
+                assignment = await GameRepository.create_game_assignment(
+                    game_id=g["id"],
+                    question_set_id=payload.question_set_id or payload.questionSetId,
+                    trainer_id=ctx.user_id,
+                    institution_id=batch_row["institution_id"] or ctx.college_id,
+                    department_id=batch_row["department_id"] or ctx.department_id,
+                    batch_id=batch_uuid,
+                    start_date=sd_parsed,
+                    deadline=dl_parsed,
+                    max_attempts=payload.max_attempts,
+                    pass_score=ps_val,
+                    notes=payload.notes,
+                    eedi_config=eedi_cfg
+                )
+            except Conflict:
                 if len(target_batches) == 1:
-                    raise Conflict(f"This game is already assigned to batch '{batch_row['name']}'.")
+                    raise
                 continue
-
-            assignment = await GameRepository.create_game_assignment(
-                game_id=g["id"],
-                question_set_id=payload.question_set_id or payload.questionSetId,
-                trainer_id=ctx.user_id,
-                institution_id=batch_row["institution_id"] or ctx.college_id,
-                department_id=batch_row["department_id"] or ctx.department_id,
-                batch_id=batch_uuid,
-                deadline=dl_parsed,
-                max_attempts=payload.max_attempts,
-                notes=payload.notes,
-                eedi_config=eedi_cfg
+            await write_audit(
+                ctx,
+                action="assign_game",
+                entity_type="game_assignments",
+                entity_id=str(assignment["id"]),
+                detail=f"game={g['code']} batch={batch_row['name']} status={assignment['status']}",
             )
             created_assignments.append({
                 "id": str(assignment["id"]),
@@ -854,6 +927,10 @@ async def trainer_assign_game(
                 "questionSetId": str(assignment["question_set_id"]) if assignment.get("question_set_id") else None,
                 "batchId": str(assignment["batch_id"]),
                 "batchName": batch_row["name"],
+                "status": assignment["status"],
+                "startDate": assignment["start_date"].isoformat() if assignment.get("start_date") else None,
+                "deadline": assignment["deadline"].isoformat() if assignment.get("deadline") else None,
+                "passScore": float(assignment["pass_score"]) if assignment.get("pass_score") is not None else None,
                 "maxAttempts": assignment["max_attempts"],
                 "notes": assignment.get("notes"),
                 "eediConfig": eedi_cfg
@@ -876,20 +953,510 @@ async def trainer_assign_game(
 
 @router.get("/trainer/games/analytics")
 async def trainer_game_analytics(
-    game_id: str | None = None,
+    game_id: str | None = Query(None),
     batchId: str | None = Query(None),
+    dateFrom: str | None = Query(None),
+    dateTo: str | None = Query(None),
+    status: str | None = Query(None),
     ctx: ScopeContext = TrainerCtx
 ) -> dict[str, Any]:
-    """Aggregate analytics for Trainer."""
+    """Aggregate analytics for Trainer with strict batch_trainers authorization."""
+    is_sa = ctx.role == Role.SUPER_ADMIN.value or ctx.role == Role.SUPER_ADMIN
+    allowed_batches = await GameRepository.get_authorized_batch_ids(ctx.user_id, is_super_admin=is_sa)
+    if batchId and not is_sa:
+        async with get_pg_connection() as conn:
+            if not await GameRepository.check_trainer_batch_access(conn, ctx.user_id, batchId, is_super_admin=False):
+                raise ScopeForbidden("You are not authorized to view analytics for this batch.")
+
+    df_parsed = None
+    dt_parsed = None
+    if dateFrom:
+        try:
+            df_parsed = datetime.fromisoformat(dateFrom.replace("Z", "+00:00"))
+        except Exception:
+            df_parsed = None
+    if dateTo:
+        try:
+            dt_parsed = datetime.fromisoformat(dateTo.replace("Z", "+00:00"))
+        except Exception:
+            dt_parsed = None
+
     analytics = await GameRepository.get_game_analytics(
         game_id=game_id,
-        institution_id=ctx.college_id,
-        batch_id=batchId
+        institution_id=ctx.college_id if not is_sa else None,
+        batch_id=batchId,
+        allowed_batch_ids=allowed_batches,
+        date_from=df_parsed,
+        date_to=dt_parsed,
+        assignment_status=status,
     )
     return {
         "success": True,
         "data": analytics
     }
+
+
+# =============================================================================
+# GAME MANAGEMENT SYSTEM: ASSIGNMENTS, PARTICIPANTS, FEEDBACK & EXCEL EXPORT
+# =============================================================================
+
+@router.post("/student/games/{game_id}/feedback")
+async def student_submit_game_feedback(
+    game_id: str,
+    payload: GameFeedbackRequest,
+    ctx: ScopeContext = StudentCtx,
+) -> dict[str, Any]:
+    """Submit optional student feedback for an explicitly owned attempt_id."""
+    att_id = (payload.attempt_id or payload.attemptId or "").strip()
+    if not att_id:
+        raise ValidationError("attempt_id is required to submit game feedback.")
+    overall = payload.overall_rating if payload.overall_rating is not None else payload.overallRating
+    quality = payload.question_quality_rating if payload.question_quality_rating is not None else payload.questionQualityRating
+    time_mgmt = (payload.time_management or payload.timeManagement or "").strip()
+    if overall is None or quality is None:
+        raise ValidationError("overall_rating and question_quality_rating (1-5) are required.")
+    diff = payload.difficulty.strip().title()
+    if diff not in ("Easy", "Moderate", "Difficult"):
+        raise ValidationError("difficulty must be Easy, Moderate, or Difficult.")
+    tm = time_mgmt.title()
+    if tm not in ("Sufficient", "Insufficient"):
+        raise ValidationError("time_management must be Sufficient or Insufficient.")
+
+    g = await GameRepository.get_game_by_id(game_id) or await GameRepository.get_game_by_code(game_id)
+    if not g:
+        raise NotFound(f"Game '{game_id}' not found.")
+
+    fb = await GameRepository.upsert_game_feedback(
+        game_id=g["id"],
+        attempt_id=att_id,
+        participant_user_id=ctx.user_id,
+        overall_rating=overall,
+        difficulty=diff,
+        question_quality_rating=quality,
+        time_management=tm,
+        written_feedback=payload.written_feedback if payload.written_feedback is not None else payload.writtenFeedback,
+    )
+    return {"success": True, "data": fb}
+
+
+@router.get("/student/games/{game_id}/feedback")
+async def student_get_game_feedback(
+    game_id: str,
+    attempt_id: str = Query(..., min_length=4),
+    ctx: ScopeContext = StudentCtx,
+) -> dict[str, Any]:
+    """Retrieve student's own submitted feedback for an explicit attempt_id."""
+    g = await GameRepository.get_game_by_id(game_id) or await GameRepository.get_game_by_code(game_id)
+    if not g:
+        raise NotFound(f"Game '{game_id}' not found.")
+    fb = await GameRepository.get_student_game_feedback(g["id"], attempt_id, ctx.user_id)
+    return {"success": True, "data": fb}
+
+
+@router.get("/trainer/games/assignments")
+async def trainer_list_game_assignments(
+    batchId: str | None = Query(None),
+    gameId: str | None = Query(None),
+    gameName: str | None = Query(None),
+    batchName: str | None = Query(None),
+    status: str | None = Query(None),
+    search: str | None = Query(None),
+    startFrom: str | None = Query(None),
+    startTo: str | None = Query(None),
+    endFrom: str | None = Query(None),
+    endTo: str | None = Query(None),
+    createdFrom: str | None = Query(None),
+    createdTo: str | None = Query(None),
+    participation: str | None = Query(None),
+    sortBy: str = Query("created_at"),
+    sortDir: str = Query("desc"),
+    page: int = Query(1, ge=1),
+    pageSize: int = Query(25, ge=1, le=100),
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    is_sa = ctx.role == Role.SUPER_ADMIN.value or ctx.role == Role.SUPER_ADMIN
+    allowed = await GameRepository.get_authorized_batch_ids(ctx.user_id, is_super_admin=is_sa)
+    if batchId and not is_sa:
+        async with get_pg_connection() as conn:
+            if not await GameRepository.check_trainer_batch_access(conn, ctx.user_id, batchId, is_super_admin=False):
+                raise ScopeForbidden("You are not authorized to view assignments for this batch.")
+
+    def _opt_dt(val: str | None, end_of_day: bool = False) -> datetime | None:
+        if not val or not val.strip():
+            return None
+        s = val.strip()
+        try:
+            if len(s) == 10:
+                s = f"{s}T{'23:59:59+00:00' if end_of_day else '00:00:00+00:00'}"
+            return datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except Exception:
+            return None
+
+    data = await GameRepository.list_assignments(
+        allowed_batch_ids=allowed,
+        batch_id=batchId,
+        game_id=gameId,
+        game_name=gameName,
+        batch_name=batchName,
+        status=status,
+        search=search,
+        start_from=_opt_dt(startFrom),
+        start_to=_opt_dt(startTo, end_of_day=True),
+        end_from=_opt_dt(endFrom),
+        end_to=_opt_dt(endTo, end_of_day=True),
+        created_from=_opt_dt(createdFrom),
+        created_to=_opt_dt(createdTo, end_of_day=True),
+        participation=participation,
+        sort_by=sortBy,
+        sort_dir=sortDir,
+        page=page,
+        page_size=pageSize,
+    )
+    return {"success": True, "data": data}
+
+
+@router.get("/trainer/games/assignments/{assignment_id}")
+async def trainer_get_game_assignment_detail(
+    assignment_id: str,
+    includeUnassigned: bool = Query(False),
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    is_sa = ctx.role == Role.SUPER_ADMIN.value or ctx.role == Role.SUPER_ADMIN
+    data = await GameRepository.get_assignment_detail(
+        assignment_id=assignment_id,
+        trainer_user_id=ctx.user_id,
+        is_super_admin=is_sa,
+        include_unassigned=includeUnassigned,
+    )
+    return {"success": True, "data": data}
+
+
+@router.patch("/trainer/games/assignments/{assignment_id}")
+async def trainer_update_game_assignment(
+    assignment_id: str,
+    payload: UpdateGameAssignmentRequest,
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    is_sa = ctx.role == Role.SUPER_ADMIN.value or ctx.role == Role.SUPER_ADMIN
+    fields = payload.model_fields_set
+
+    def _parse_dt(val: str | None) -> datetime | None:
+        if not val:
+            return None
+        return datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+
+    sd_arg: Any = ...
+    if "startDate" in fields or "start_date" in fields:
+        sd_arg = _parse_dt(payload.startDate if "startDate" in fields else payload.start_date)
+    dl_arg: Any = ...
+    if "deadline" in fields or "dueDate" in fields:
+        dl_arg = _parse_dt(payload.deadline if "deadline" in fields else payload.dueDate)
+    ps_arg: Any = ...
+    if "passScore" in fields or "pass_score" in fields:
+        ps_arg = payload.passScore if "passScore" in fields else payload.pass_score
+    notes_arg: Any = ... if "notes" not in fields else payload.notes
+    max_att = payload.maxAttempts if payload.maxAttempts is not None else payload.max_attempts
+    qs_id = payload.questionSetId if payload.questionSetId is not None else payload.question_set_id
+
+    updated = await GameRepository.update_assignment(
+        assignment_id=assignment_id,
+        trainer_user_id=ctx.user_id,
+        is_super_admin=is_sa,
+        start_date=sd_arg,
+        deadline=dl_arg,
+        max_attempts=max_att,
+        pass_score=ps_arg,
+        notes=notes_arg,
+        question_set_id=qs_id,
+        status=payload.status,
+    )
+    await write_audit(
+        ctx,
+        action="update_game_assignment",
+        entity_type="game_assignments",
+        entity_id=assignment_id,
+        detail=f"status={updated['status']} qset={updated['questionSetId']}",
+    )
+    return {"success": True, "data": updated}
+
+
+@router.post("/trainer/games/assignments/{assignment_id}/end")
+async def trainer_end_game_assignment(
+    assignment_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    is_sa = ctx.role == Role.SUPER_ADMIN.value or ctx.role == Role.SUPER_ADMIN
+    res = await GameRepository.end_assignment(
+        assignment_id=assignment_id,
+        trainer_user_id=ctx.user_id,
+        is_super_admin=is_sa,
+    )
+    await write_audit(
+        ctx,
+        action="end_game_assignment",
+        entity_type="game_assignments",
+        entity_id=assignment_id,
+        detail=f"in_progress_sessions={res['inProgressSessions']}",
+    )
+    return {"success": True, "data": res}
+
+
+@router.get("/trainer/games/assignments/{assignment_id}/participants")
+async def trainer_get_game_assignment_participants(
+    assignment_id: str,
+    includeUnassigned: bool = Query(False),
+    search: str | None = Query(None),
+    filter: str | None = Query("all"),
+    sortBy: str = Query("name"),
+    sortDir: str = Query("asc"),
+    page: int = Query(1, ge=1),
+    pageSize: int = Query(50, ge=1, le=500),
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    is_sa = ctx.role == Role.SUPER_ADMIN.value or ctx.role == Role.SUPER_ADMIN
+    data = await GameRepository.get_assignment_participants(
+        assignment_id=assignment_id,
+        trainer_user_id=ctx.user_id,
+        is_super_admin=is_sa,
+        include_unassigned=includeUnassigned,
+        search=search,
+        filter_status=filter,
+        sort_by=sortBy,
+        sort_dir=sortDir,
+        page=page,
+        page_size=pageSize,
+    )
+    data.pop("_allItems", None)
+    return {"success": True, "data": data}
+
+
+@router.get("/trainer/games/assignments/{assignment_id}/students/{student_id}/attempts")
+async def trainer_get_student_game_attempts(
+    assignment_id: str,
+    student_id: str,
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    is_sa = ctx.role == Role.SUPER_ADMIN.value or ctx.role == Role.SUPER_ADMIN
+    items = await GameRepository.get_student_assignment_attempts(
+        assignment_id=assignment_id,
+        student_id=student_id,
+        trainer_user_id=ctx.user_id,
+        is_super_admin=is_sa,
+    )
+    return {"success": True, "data": items}
+
+
+@router.get("/trainer/games/assignments/{assignment_id}/feedback")
+async def trainer_get_game_assignment_feedback(
+    assignment_id: str,
+    latestPerStudent: bool = Query(True),
+    rating: int | None = Query(None, ge=1, le=5),
+    ctx: ScopeContext = TrainerCtx,
+) -> dict[str, Any]:
+    is_sa = ctx.role == Role.SUPER_ADMIN.value or ctx.role == Role.SUPER_ADMIN
+    data = await GameRepository.get_assignment_feedback(
+        assignment_id=assignment_id,
+        trainer_user_id=ctx.user_id,
+        is_super_admin=is_sa,
+        latest_per_student=latestPerStudent,
+        rating_filter=rating,
+    )
+    return {"success": True, "data": data}
+
+
+@router.get("/trainer/games/assignments/{assignment_id}/export.xlsx")
+async def trainer_export_game_assignment_excel(
+    assignment_id: str,
+    includeUnassigned: bool = Query(False),
+    ctx: ScopeContext = TrainerCtx,
+) -> StreamingResponse:
+    """Batch-wide 4-sheet openpyxl export including ALL unplayed students with true NULL blanks."""
+    import re
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+
+    is_sa = ctx.role == Role.SUPER_ADMIN.value or ctx.role == Role.SUPER_ADMIN
+    detail = await GameRepository.get_assignment_detail(
+        assignment_id=assignment_id,
+        trainer_user_id=ctx.user_id,
+        is_super_admin=is_sa,
+        include_unassigned=includeUnassigned,
+    )
+    roster = await GameRepository.get_assignment_participants(
+        assignment_id=assignment_id,
+        trainer_user_id=ctx.user_id,
+        is_super_admin=is_sa,
+        include_unassigned=includeUnassigned,
+        page=1,
+        page_size=0,
+    )
+    all_students = roster.pop("_allItems")
+    fb = await GameRepository.get_assignment_feedback(
+        assignment_id=assignment_id,
+        trainer_user_id=ctx.user_id,
+        is_super_admin=is_sa,
+        latest_per_student=False,
+    )
+
+    asgn = detail["assignment"]
+    stats = detail["stats"]
+    wb = Workbook()
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+
+    def _style_header(ws: Any, headers: list[str]) -> None:
+        ws.append(headers)
+        for col_idx in range(1, len(headers) + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.font = header_font
+            cell.fill = header_fill
+
+    # Sheet 1: Summary
+    ws_sum = wb.active
+    ws_sum.title = "Summary"
+    _style_header(ws_sum, ["Metric", "Value"])
+    summary_rows = [
+        ("Game", asgn["gameTitle"]),
+        ("Batch", asgn["batchName"]),
+        ("Status", asgn["status"]),
+        ("Question Set Version", f"v{asgn['questionSetVersion']}" if asgn.get("questionSetVersion") else None),
+        ("Start Date", asgn["startDate"]),
+        ("End Date / Deadline", asgn["deadline"]),
+        ("Max Attempts", asgn["maxAttempts"]),
+        ("Pass Score (%)", asgn["passScore"]),
+        ("Total Assigned Students", stats["totalStudents"]),
+        ("Students Played", stats["playedStudents"]),
+        ("Students Not Played", stats["notPlayedStudents"]),
+        ("Participation Rate (%)", stats["participationRate"]),
+        ("Total Attempts", stats["totalAttempts"]),
+        ("Pass Count", stats["passCount"]),
+        ("Fail Count", stats["failCount"]),
+        ("Pass Ratio (%)", stats["passRatio"]),
+        ("Avg Best Accuracy (%)", stats["avgBestAccuracy"]),
+        ("Avg EEDI Score", stats["avgEedi"]),
+        ("Optional Feedback Count", stats["feedbackCount"]),
+        ("Avg Feedback Rating", stats["avgOverallRating"]),
+    ]
+    for metric, val in summary_rows:
+        ws_sum.append([metric, val])
+
+    # Sheet 2: Participants (ALL batch students; unplayed keep true None/blank cells)
+    ws_part = wb.create_sheet("Participants")
+    _style_header(
+        ws_part,
+        [
+            "Student Name", "Student ID / Roll No", "Batch", "Game Name",
+            "Play Status", "Total Attempts", "First Played At", "Last Played At",
+            "Best Score (pts)", "Latest Score (pts)", "Best Accuracy (%)", "Latest Accuracy (%)",
+            "Pass / Fail Status", "EEDI Evaluation", "EEDI Score",
+        ],
+    )
+    play_label = {
+        "PLAYED": "Played",
+        "NOT_PLAYED": "Not Played",
+        "IN_PROGRESS": "In Progress",
+        "ABANDONED": "Abandoned",
+    }
+    for s in all_students:
+        is_unplayed = s["playStatus"] == "NOT_PLAYED"
+        ws_part.append([
+            s["studentName"],
+            s["rollNumber"] or None,
+            s["batchName"],
+            s["gameTitle"],
+            play_label.get(s["playStatus"], s["playStatus"]),
+            0 if is_unplayed else s["totalAttempts"],
+            None if is_unplayed else s["firstPlayedAt"],
+            None if is_unplayed else s["lastPlayedAt"],
+            None if is_unplayed else s["bestScore"],
+            None if is_unplayed else s["latestScore"],
+            None if is_unplayed else s["bestAccuracy"],
+            None if is_unplayed else s["latestAccuracy"],
+            None if is_unplayed else s["passFail"],
+            None if is_unplayed else s["eediStatus"],
+            None if is_unplayed else s["eediScore"],
+        ])
+
+    # Sheet 3: Attempt History
+    ws_att = wb.create_sheet("Attempt History")
+    _style_header(
+        ws_att,
+        [
+            "Student Name", "Student ID / Roll No", "Attempt ID", "Status",
+            "Question Set Version", "Raw Score (pts)", "Correct Answers", "Total Questions",
+            "Accuracy (%)", "Highest Difficulty", "Duration (s)", "XP Earned",
+            "EEDI Score", "Started At", "Completed At",
+        ],
+    )
+    async with get_pg_connection() as conn:
+        att_rows = await conn.fetch(
+            """
+            SELECT ga.*, u.name AS student_name, COALESCE(sp.roll_number, '') AS roll_number,
+                   qs.version AS qset_version
+            FROM game_attempts ga
+            JOIN users u ON u.id = ga.participant_user_id
+            LEFT JOIN student_profiles sp ON sp.user_id = u.id
+            LEFT JOIN game_question_sets qs ON qs.id = ga.question_set_id
+            WHERE ga.assignment_id = $1
+            ORDER BY ga.started_at DESC
+            """,
+            UUID(str(assignment_id)),
+        )
+    for r in att_rows:
+        tq = int(r["total_questions"] or 0)
+        acc = round((int(r["correct_answers"] or 0) / tq) * 100.0, 2) if tq > 0 else None
+        ws_att.append([
+            r["student_name"],
+            r["roll_number"] or None,
+            str(r["id"]),
+            str(r["status"]),
+            f"v{r['qset_version']}" if r.get("qset_version") else None,
+            int(r["raw_score"] or 0),
+            int(r["correct_answers"] or 0),
+            tq,
+            acc,
+            str(r["highest_difficulty"]),
+            int(r["duration_seconds"] or 0),
+            int(r["xp_earned"] or 0),
+            float(r["final_eedi"]) if r["final_eedi"] is not None else None,
+            r["started_at"].isoformat() if r.get("started_at") else None,
+            r["completed_at"].isoformat() if r.get("completed_at") else None,
+        ])
+
+    # Sheet 4: Feedback
+    ws_fb = wb.create_sheet("Feedback")
+    _style_header(
+        ws_fb,
+        [
+            "Student Name", "Student ID / Roll No", "Attempt ID",
+            "Overall Rating", "Difficulty", "Question Quality Rating",
+            "Time Management", "Written Feedback", "Submitted At",
+        ],
+    )
+    for item in fb["items"]:
+        ws_fb.append([
+            item["studentName"],
+            item["rollNumber"] or None,
+            item["attemptId"],
+            item["overallRating"],
+            item["difficulty"],
+            item["questionQualityRating"],
+            item["timeManagement"],
+            item["writtenFeedback"],
+            item["createdAt"],
+        ])
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    safe_game = re.sub(r"[^A-Za-z0-9_-]+", "_", asgn["gameTitle"] or "game")[:40]
+    safe_batch = re.sub(r"[^A-Za-z0-9_-]+", "_", asgn["batchName"] or "batch")[:30]
+    filename = f"{safe_game}_{safe_batch}_{datetime.now(timezone.utc).strftime('%Y%m%d')}.xlsx"
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 # =============================================================================

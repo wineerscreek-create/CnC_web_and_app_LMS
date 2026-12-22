@@ -3,6 +3,7 @@
 import * as React from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { GameFeedbackModal } from '@/components/games/GameFeedbackModal';
 import {
   ArrowLeft,
   Flame,
@@ -464,17 +465,24 @@ export function GameRunner({ gameId }: GameRunnerProps) {
             </div>
 
             {/* Bottom Actions */}
-            <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-800">
-              <Button asChild variant="secondary">
-                <Link href="/student/games">Back to Games Hub</Link>
-              </Button>
-              <Button
-                variant="primary"
-                onClick={initGame}
-                className="bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-bold"
-              >
-                <RotateCcw className="size-4 mr-2" /> Play Again
-              </Button>
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-800">
+              {attemptId ? (
+                <GameFeedbackModal gameId={gameId} attemptId={attemptId} />
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-3">
+                <Button asChild variant="secondary">
+                  <Link href="/student/games">Back to Games Hub</Link>
+                </Button>
+                <Button
+                  variant="primary"
+                  onClick={initGame}
+                  className="bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-bold"
+                >
+                  <RotateCcw className="size-4 mr-2" /> Play Again
+                </Button>
+              </div>
             </div>
           </div>
         </div>
