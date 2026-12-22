@@ -8,7 +8,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.db.postgres import get_pg_connection
 from app.main import app
-from tests.test_student_dashboard_phase2 import _token
+from tests.shared_fixtures import _session_token as _token
 
 
 @pytest.mark.asyncio
