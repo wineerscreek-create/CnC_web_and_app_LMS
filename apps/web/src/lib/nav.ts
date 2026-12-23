@@ -273,20 +273,20 @@ const ADMIN: NavGroup[] = [
   },
 ];
 
-/** Super Admin Portal — 6 main tabs. Profile is accessible via Profile Menu only. */
+/** Super Admin Portal — flat single-level destinations (6 logical groups preserved for RBAC/test structure). */
 const SUPER_ADMIN: NavGroup[] = [
   {
     label: 'Overview',
     icon: LayoutGrid,
     items: [
-      { label: 'Platform Overview', href: '/super-admin', icon: LayoutGrid },
+      { label: 'Overview', href: '/super-admin', icon: LayoutGrid },
     ],
   },
   {
     label: 'Tenant',
     icon: Building2,
     items: [
-      { label: 'Tenant Management', href: '/super-admin/colleges', icon: Building2 },
+      { label: 'Tenant', href: '/super-admin/colleges', icon: Building2 },
     ],
   },
   {
@@ -302,7 +302,7 @@ const SUPER_ADMIN: NavGroup[] = [
     label: 'Identity & Staff',
     icon: Users,
     items: [
-      { label: 'User and RBAC', href: '/super-admin/users', icon: Users },
+      { label: 'User & RBAC', href: '/super-admin/users', icon: Users },
       { label: 'Staff Provisioning', href: '/super-admin/staff-management', icon: ShieldCheck },
       { label: 'Faculty Meetings', href: '/super-admin/meetings', icon: Video },
     ],
@@ -312,17 +312,17 @@ const SUPER_ADMIN: NavGroup[] = [
     icon: BarChart3,
     items: [
       { label: 'Assessment Registry', href: '/super-admin/assessments', icon: ClipboardList },
+      { label: 'Career Building', href: '/super-admin/careers', icon: Briefcase },
       { label: 'EDI Benchmark', href: '/super-admin/eedi', icon: BarChart3 },
       { label: 'Review Test Model', href: '/super-admin/feedback', icon: MessageSquare },
     ],
   },
   {
-    label: 'Finance & Career',
+    label: 'Finance & Services',
     icon: Layers,
     items: [
-      { label: 'Revenue and GST Dashboard', href: '/super-admin/payments', icon: CreditCard },
+      { label: 'Revenue & GST', href: '/super-admin/payments', icon: CreditCard },
       { label: 'Services', href: '/super-admin/services', icon: Layers },
-      { label: 'Career Building', href: '/super-admin/careers', icon: Briefcase },
     ],
   },
 ];

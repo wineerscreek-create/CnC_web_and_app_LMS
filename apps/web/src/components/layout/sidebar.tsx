@@ -1,6 +1,6 @@
 'use client';
 
-import { ChevronDown, ChevronLeft, ChevronRight, Lock, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Lock, LogOut, X } from 'lucide-react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import * as React from 'react';
@@ -8,9 +8,10 @@ import * as React from 'react';
 import { Avatar } from '@/components/ui/misc';
 import { CNCLogo } from '@/components/ui/CNCLogo';
 import { cn } from '@/lib/cn';
-import { NAVIGATION, PORTAL_SUBTITLE, type NavGroup, type NavItem } from '@/lib/nav';
+import { NAVIGATION, PORTAL_SUBTITLE, type NavItem } from '@/lib/nav';
 import { ROLE_LABEL, type Role } from '@/lib/roleRoutes';
-import type { SessionUser } from '@/store/authSlice';
+import { useAppDispatch } from '@/store';
+import { signOut, type SessionUser } from '@/store/authSlice';
 
 function isItemActive(pathname: string, item: NavItem, home?: string): boolean {
   if (!item.href || item.href === '#') return false;
@@ -18,25 +19,26 @@ function isItemActive(pathname: string, item: NavItem, home?: string): boolean {
   return pathname === item.href || pathname.startsWith(`${item.href}/`);
 }
 
-function isGroupActive(pathname: string, group: NavGroup, home?: string): boolean {
-  return group.items.some((item) => isItemActive(pathname, item, home));
-}
-
 export function Sidebar({
   user,
   open,
   onClose,
-  side = 'left',
 }: {
   user: SessionUser;
   open: boolean;
   onClose: () => void;
+  /** @deprecated All portals now consistently render navigation on the left side. */
   side?: 'left' | 'right';
 }) {
-  const isRight = side === 'right';
   const pathname = usePathname();
+  const dispatch = useAppDispatch();
   const role = user.role as Role;
-  const groups = React.useMemo(() => NAVIGATION[role] ?? [], [role]);
+
+  // Flatten all authorized destinations into direct, single-level clickable links.
+  const items = React.useMemo(
+    () => (NAVIGATION[role] ?? []).flatMap((group) => group.items),
+    [role],
+  );
 
   const [collapsed, setCollapsed] = React.useState<boolean>(() => {
     if (typeof window !== 'undefined') {
@@ -49,29 +51,6 @@ export function Sidebar({
     return false;
   });
 
-  // Track which main tabs are expanded. Always auto-expand the group containing the active route.
-  const [openGroups, setOpenGroups] = React.useState<Record<string, boolean>>(() => {
-    const initial: Record<string, boolean> = {};
-    groups.forEach((g) => {
-      if (isGroupActive(pathname, g, user.home)) {
-        initial[g.label] = true;
-      }
-    });
-    return initial;
-  });
-
-  // Keep active group expanded when navigating via deep link or back/forward
-  React.useEffect(() => {
-    const activeGroup = groups.find((g) => isGroupActive(pathname, g, user.home));
-    if (activeGroup) {
-      setOpenGroups((prev) => (prev[activeGroup.label] ? prev : { ...prev, [activeGroup.label]: true }));
-    }
-  }, [pathname, groups, user.home]);
-
-  const toggleGroup = (label: string) => {
-    setOpenGroups((prev) => ({ ...prev, [label]: !prev[label] }));
-  };
-
   const toggleCollapsed = () => {
     setCollapsed((prev) => {
       const next = !prev;
@@ -80,6 +59,11 @@ export function Sidebar({
       } catch {}
       return next;
     });
+  };
+
+  const handleLogout = () => {
+    onClose();
+    void dispatch(signOut());
   };
 
   return (
@@ -97,15 +81,13 @@ export function Sidebar({
         role="navigation"
         aria-label="Portal navigation"
         className={cn(
-          'fixed inset-y-0 z-40 flex shrink-0 flex-col py-5 transition-all duration-300 ease-out lg:static lg:h-full lg:z-auto',
-          collapsed ? 'w-[252px] lg:w-[76px] px-2' : 'w-[252px] px-3.5',
-          isRight ? 'right-0 border-l' : 'left-0 border-r',
-          open ? 'translate-x-0' : isRight ? 'translate-x-full lg:translate-x-0' : '-translate-x-full lg:translate-x-0',
-          'bg-card text-foreground border-border shadow-xs',
+          'fixed inset-y-0 left-0 z-40 flex shrink-0 flex-col border-r border-border bg-card py-5 text-foreground shadow-xs transition-all duration-300 ease-out lg:static lg:z-auto lg:h-full',
+          collapsed ? 'w-[260px] lg:w-[76px] px-2' : 'w-[260px] px-3.5',
+          open ? 'translate-x-0' : '-translate-x-full lg:translate-x-0',
         )}
       >
-        {/* Brand header */}
-        <div className="flex flex-col gap-2.5 px-2 pb-4 border-b border-border">
+        {/* Top-left brand header & portal/role label */}
+        <div className="flex flex-col gap-2.5 border-b border-border px-2 pb-4">
           <div className="flex items-center justify-between">
             <Link
               href="/"
@@ -123,7 +105,7 @@ export function Sidebar({
                 type="button"
                 onClick={toggleCollapsed}
                 aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-                className="hidden lg:flex size-7 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+                className="hidden size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground lg:flex"
               >
                 {collapsed ? <ChevronRight className="size-4" /> : <ChevronLeft className="size-4" />}
               </button>
@@ -131,7 +113,7 @@ export function Sidebar({
                 type="button"
                 onClick={onClose}
                 aria-label="Close navigation"
-                className="rounded-lg p-1.5 text-muted-foreground hover:text-foreground hover:bg-muted lg:hidden"
+                className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground lg:hidden"
               >
                 <X className="size-4" aria-hidden />
               </button>
@@ -139,8 +121,8 @@ export function Sidebar({
           </div>
 
           {!collapsed && (
-            <div className="flex flex-col animate-in fade-in duration-200">
-              <span className="inline-flex w-fit items-center rounded-md bg-muted px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-foreground border border-border">
+            <div className="flex flex-col">
+              <span className="inline-flex w-fit items-center rounded-md border border-border bg-muted px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-foreground">
                 {PORTAL_SUBTITLE[role] || 'Portal'}
               </span>
               {role === 'HOD' && user.departmentName && (
@@ -152,171 +134,74 @@ export function Sidebar({
           )}
         </div>
 
-        {/* Collapsible main tabs (6 / 6 / 5 / 5 / 6) */}
-        <div className="flex-1 overflow-y-auto pr-1 py-4 scroll-thin space-y-1.5">
-          {groups.map((group) => {
-            const groupActive = isGroupActive(pathname, group, user.home);
-            const isSingle = group.items.length === 1;
-            const firstItem = group.items[0];
-            const GroupIcon = group.icon ?? firstItem?.icon;
-            const isExpanded = Boolean(openGroups[group.label]) || groupActive;
+        {/* Flat, single-level navigation links (no expandable groups or submenus) */}
+        <ul className="flex-1 space-y-1 overflow-y-auto py-4 pr-1 scroll-thin">
+          {items.map((item) => {
+            const Icon = item.icon;
+            const active = isItemActive(pathname, item, user.home);
 
-            // Single-item main tab: direct link (zero extra click friction)
-            if (isSingle && firstItem) {
-              const Icon = GroupIcon || firstItem.icon;
-              const active = isItemActive(pathname, firstItem, user.home);
+            if (item.locked) {
               return (
-                <div key={group.label} data-testid={`nav-group-${group.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}>
-                  <Link
-                    href={firstItem.href}
-                    onClick={onClose}
-                    title={collapsed ? group.label : undefined}
-                    aria-current={active ? 'page' : undefined}
+                <li key={item.href}>
+                  <div
+                    title={collapsed ? item.label : item.lockReason}
                     className={cn(
-                      'group relative flex items-center gap-2.5 rounded-xl text-sm font-semibold transition-colors duration-150',
-                      collapsed ? 'px-2 py-2.5 justify-center' : 'px-3 py-2.5',
-                      active
-                        ? 'bg-primary/10 text-primary'
-                        : 'text-foreground/85 hover:bg-muted/70 hover:text-foreground',
+                      'flex cursor-not-allowed items-center gap-2.5 rounded-xl text-sm font-medium text-muted-foreground opacity-55',
+                      collapsed ? 'justify-center px-2 py-2.5' : 'px-3 py-2.5',
                     )}
                   >
-                    <Icon
-                      className={cn(
-                        'size-4 shrink-0 transition-colors',
-                        active ? 'text-primary' : 'text-muted-foreground group-hover:text-foreground',
-                      )}
-                      aria-hidden
-                    />
-                    {!collapsed && <span className="truncate">{group.label}</span>}
-                    {active && (
-                      <span
-                        className={cn(
-                          'absolute top-1/2 -translate-y-1/2 h-5 w-1 bg-primary',
-                          isRight ? 'right-0 rounded-l-full' : 'left-0 rounded-r-full',
-                        )}
-                        aria-hidden="true"
-                      />
+                    <Icon className="size-4 shrink-0" aria-hidden />
+                    {!collapsed && (
+                      <>
+                        <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                        <Lock className="size-3 shrink-0" aria-hidden />
+                      </>
                     )}
-                  </Link>
-                </div>
+                  </div>
+                </li>
               );
             }
 
-            // Multi-item main tab: expandable/collapsible accordion group
             return (
-              <div
-                key={group.label}
-                data-testid={`nav-group-${group.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
-                className="space-y-1"
-              >
-                {collapsed ? (
-                  <Link
-                    href={firstItem?.href || '#'}
-                    onClick={onClose}
-                    title={group.label}
-                    aria-current={groupActive ? 'page' : undefined}
+              <li key={item.href}>
+                <Link
+                  href={item.href}
+                  onClick={onClose}
+                  title={collapsed ? item.label : undefined}
+                  aria-current={active ? 'page' : undefined}
+                  className={cn(
+                    'group relative flex items-center gap-2.5 rounded-xl text-sm font-medium transition-colors duration-150',
+                    collapsed ? 'justify-center px-2 py-2.5' : 'px-3 py-2.5',
+                    active
+                      ? 'bg-primary/10 font-semibold text-primary'
+                      : 'text-foreground/85 hover:bg-muted/70 hover:text-foreground',
+                  )}
+                >
+                  <Icon
                     className={cn(
-                      'group relative flex items-center justify-center rounded-xl px-2 py-2.5 text-sm font-semibold transition-colors',
-                      groupActive
-                        ? 'bg-primary/10 text-primary'
-                        : 'text-foreground/85 hover:bg-muted/70 hover:text-foreground',
+                      'size-4 shrink-0 transition-colors',
+                      active ? 'text-primary' : 'text-muted-foreground group-hover:text-foreground',
                     )}
-                  >
-                    {GroupIcon && <GroupIcon className="size-4 shrink-0" aria-hidden />}
-                    {groupActive && (
-                      <span
-                        className={cn(
-                          'absolute top-1/2 -translate-y-1/2 h-5 w-1 bg-primary',
-                          isRight ? 'right-0 rounded-l-full' : 'left-0 rounded-r-full',
-                        )}
-                        aria-hidden="true"
-                      />
-                    )}
-                  </Link>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => toggleGroup(group.label)}
-                      aria-expanded={isExpanded}
-                      className={cn(
-                        'group relative flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-semibold transition-colors duration-150 text-left',
-                        groupActive
-                          ? 'bg-primary/8 text-primary'
-                          : 'text-foreground/85 hover:bg-muted/70 hover:text-foreground',
-                      )}
-                    >
-                      {GroupIcon && (
-                        <GroupIcon
-                          className={cn(
-                            'size-4 shrink-0 transition-colors',
-                            groupActive ? 'text-primary' : 'text-muted-foreground group-hover:text-foreground',
-                          )}
-                          aria-hidden
-                        />
-                      )}
-                      <span className="min-w-0 flex-1 truncate">{group.label}</span>
-                      <ChevronDown
-                        className={cn(
-                          'size-3.5 shrink-0 text-muted-foreground transition-transform duration-200',
-                          isExpanded && 'rotate-180',
-                        )}
-                        aria-hidden
-                      />
-                    </button>
-
-                    {isExpanded && (
-                      <ul className="ml-4 border-l border-border/80 pl-2.5 space-y-0.5">
-                        {group.items.map((item) => {
-                          const active = isItemActive(pathname, item, user.home);
-                          const Icon = item.icon;
-                          return (
-                            <li key={`${group.label}-${item.href}`}>
-                              {item.locked ? (
-                                <div className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium opacity-50 cursor-not-allowed text-muted-foreground">
-                                  <Icon className="size-3.5 shrink-0" aria-hidden />
-                                  <span className="truncate">{item.label}</span>
-                                  <Lock className="ml-auto size-3" aria-hidden />
-                                </div>
-                              ) : (
-                                <Link
-                                  href={item.href}
-                                  onClick={onClose}
-                                  aria-current={active ? 'page' : undefined}
-                                  className={cn(
-                                    'flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] font-medium transition-colors duration-150',
-                                    active
-                                      ? 'bg-primary/10 text-primary font-semibold'
-                                      : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground',
-                                  )}
-                                >
-                                  <Icon
-                                    className={cn(
-                                      'size-3.5 shrink-0',
-                                      active ? 'text-primary' : 'text-muted-foreground',
-                                    )}
-                                    aria-hidden
-                                  />
-                                  <span className="truncate">{item.label}</span>
-                                </Link>
-                              )}
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                  </>
-                )}
-              </div>
+                    aria-hidden
+                  />
+                  {!collapsed && <span className="min-w-0 flex-1 truncate">{item.label}</span>}
+                  {active && (
+                    <span
+                      className="absolute left-0 top-1/2 h-5 w-1 -translate-y-1/2 rounded-r-full bg-primary"
+                      aria-hidden="true"
+                    />
+                  )}
+                </Link>
+              </li>
             );
           })}
-        </div>
+        </ul>
 
-        {/* User bar at bottom */}
-        <div className="border-t border-border pt-3 mt-auto">
+        {/* User profile & logout at bottom */}
+        <div className="mt-auto space-y-2 border-t border-border pt-3">
           <div
             className={cn(
-              'flex items-center gap-2.5 rounded-xl border border-border bg-card p-2.5 transition-all duration-200 hover:border-accent/40',
+              'flex items-center gap-2.5 rounded-xl border border-border bg-card p-2.5',
               collapsed && 'justify-center p-2',
             )}
           >
@@ -332,10 +217,20 @@ export function Sidebar({
               </div>
             )}
           </div>
+          <button
+            type="button"
+            onClick={handleLogout}
+            title={collapsed ? 'Log out' : undefined}
+            className={cn(
+              'flex w-full items-center gap-2.5 rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-muted-foreground transition-colors hover:bg-muted hover:text-foreground',
+              collapsed && 'justify-center px-2',
+            )}
+          >
+            <LogOut className="size-3.5 shrink-0" aria-hidden />
+            {!collapsed && <span>Log out</span>}
+          </button>
         </div>
       </aside>
     </>
   );
 }
-
-export { Sidebar as PortalSidebar };

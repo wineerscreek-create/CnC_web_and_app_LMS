@@ -7,7 +7,6 @@ export default function SuperAdminLayout({ children }: { children: React.ReactNo
     <PortalPage
       allow="SUPER_ADMIN"
       searchPlaceholder="Search tenants, users, courses, assessments…"
-      sidebarSide="right"
     >
       {children}
     </PortalPage>

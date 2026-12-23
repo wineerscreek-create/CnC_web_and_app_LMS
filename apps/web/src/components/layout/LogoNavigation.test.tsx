@@ -8,6 +8,12 @@ vi.mock('next/navigation', () => ({
   usePathname: () => '/trainer/dashboard',
 }));
 
+vi.mock('@/store', () => ({
+  useAppDispatch: () => vi.fn(),
+  useAppSelector: (selector: (state: any) => unknown) =>
+    selector({ ui: { sidebarOpen: false }, auth: { user: null } }),
+}));
+
 describe('Global Logo Navigation & Rendering', () => {
   const roles = ['STUDENT', 'TRAINER', 'ADMIN', 'SUPER_ADMIN'] as const;
 

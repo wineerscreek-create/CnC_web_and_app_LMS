@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 import { Sidebar } from './sidebar';
@@ -53,9 +53,9 @@ describe('portal sidebar', () => {
       />,
     );
     const nav = screen.getByRole('navigation');
-    // Expand Labs & Simulations accordion to inspect nested Practice Lab link
-    fireEvent.click(within(nav).getByRole('button', { name: /labs & simulations/i }));
-    expect(within(nav).getByRole('link', { name: /practice/i })).toBeInTheDocument();
+    // Flat navigation: Practice Lab is directly clickable without expanding any group
+    expect(within(nav).queryByRole('button', { name: /labs & simulations/i })).not.toBeInTheDocument();
+    expect(within(nav).getByRole('link', { name: /practice lab/i })).toBeInTheDocument();
     expect(within(nav).queryByRole('link', { name: /evaluations/i })).not.toBeInTheDocument();
     expect(within(nav).queryByRole('link', { name: /audit/i })).not.toBeInTheDocument();
   });

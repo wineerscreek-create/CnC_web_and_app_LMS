@@ -112,7 +112,7 @@ describe('Portal Navigation Architecture (6/6/5/5/6 & Public 5)', () => {
     expect(hodHrefs).toContain('/hod/assessments');
   });
 
-  it('auto-expands the active group, marks aria-current, and toggles other groups', () => {
+  it('renders flat left-side links directly with zero expandable menus and marks aria-current', () => {
     mockPathname = '/student/learning';
     render(
       <Sidebar
@@ -129,18 +129,22 @@ describe('Portal Navigation Architecture (6/6/5/5/6 & Public 5)', () => {
     );
 
     const nav = screen.getByRole('navigation', { name: /portal navigation/i });
+    expect(nav.className).toContain('left-0');
+    expect(nav.className).toContain('border-r');
+
     const current = within(nav).getByRole('link', { current: 'page' });
     expect(current).toHaveAttribute('href', '/student/learning');
 
-    // Expand Labs & Simulations group
-    const labsBtn = within(nav).getByRole('button', { name: /labs & simulations/i });
-    expect(labsBtn).toHaveAttribute('aria-expanded', 'false');
-    fireEvent.click(labsBtn);
-    expect(labsBtn).toHaveAttribute('aria-expanded', 'true');
+    // No expandable accordion buttons or aria-expanded attributes
+    expect(within(nav).queryByRole('button', { name: /labs & simulations/i })).not.toBeInTheDocument();
+    expect(nav.querySelectorAll('[aria-expanded]')).toHaveLength(0);
+
+    // Every destination is directly clickable
     expect(within(nav).getByRole('link', { name: /ai presentation coach/i })).toHaveAttribute(
       'href',
       '/student/practice/presentation-coach',
     );
+    expect(within(nav).getByRole('button', { name: /log out/i })).toBeInTheDocument();
   });
 
   it('renders public navbar with 5 main items and Company dropdown', () => {
