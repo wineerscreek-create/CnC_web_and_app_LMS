@@ -1,6 +1,6 @@
 'use client';
 
-import { ChevronLeft, ChevronRight, Lock, X } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, Lock, X } from 'lucide-react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import * as React from 'react';
@@ -8,9 +8,19 @@ import * as React from 'react';
 import { Avatar } from '@/components/ui/misc';
 import { CNCLogo } from '@/components/ui/CNCLogo';
 import { cn } from '@/lib/cn';
-import { NAVIGATION, PORTAL_SUBTITLE } from '@/lib/nav';
+import { NAVIGATION, PORTAL_SUBTITLE, type NavGroup, type NavItem } from '@/lib/nav';
 import { ROLE_LABEL, type Role } from '@/lib/roleRoutes';
 import type { SessionUser } from '@/store/authSlice';
+
+function isItemActive(pathname: string, item: NavItem, home?: string): boolean {
+  if (!item.href || item.href === '#') return false;
+  if (home && item.href === home) return pathname === item.href;
+  return pathname === item.href || pathname.startsWith(`${item.href}/`);
+}
+
+function isGroupActive(pathname: string, group: NavGroup, home?: string): boolean {
+  return group.items.some((item) => isItemActive(pathname, item, home));
+}
 
 export function Sidebar({
   user,
@@ -23,7 +33,7 @@ export function Sidebar({
 }) {
   const pathname = usePathname();
   const role = user.role as Role;
-  const groups = NAVIGATION[role] ?? [];
+  const groups = React.useMemo(() => NAVIGATION[role] ?? [], [role]);
 
   const [collapsed, setCollapsed] = React.useState<boolean>(() => {
     if (typeof window !== 'undefined') {
@@ -35,6 +45,29 @@ export function Sidebar({
     }
     return false;
   });
+
+  // Track which main tabs are expanded. Always auto-expand the group containing the active route.
+  const [openGroups, setOpenGroups] = React.useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {};
+    groups.forEach((g) => {
+      if (isGroupActive(pathname, g, user.home)) {
+        initial[g.label] = true;
+      }
+    });
+    return initial;
+  });
+
+  // Keep active group expanded when navigating via deep link or back/forward
+  React.useEffect(() => {
+    const activeGroup = groups.find((g) => isGroupActive(pathname, g, user.home));
+    if (activeGroup) {
+      setOpenGroups((prev) => (prev[activeGroup.label] ? prev : { ...prev, [activeGroup.label]: true }));
+    }
+  }, [pathname, groups, user.home]);
+
+  const toggleGroup = (label: string) => {
+    setOpenGroups((prev) => ({ ...prev, [label]: !prev[label] }));
+  };
 
   const toggleCollapsed = () => {
     setCollapsed((prev) => {
@@ -62,7 +95,7 @@ export function Sidebar({
         aria-label="Portal navigation"
         className={cn(
           'fixed inset-y-0 left-0 z-40 flex shrink-0 flex-col py-5 transition-all duration-300 ease-out lg:static lg:h-full lg:z-auto',
-          collapsed ? 'w-[240px] lg:w-[76px] px-2' : 'w-[240px] px-3.5',
+          collapsed ? 'w-[252px] lg:w-[76px] px-2' : 'w-[252px] px-3.5',
           open ? 'translate-x-0' : '-translate-x-full lg:translate-x-0',
           'bg-card text-foreground border-r border-border shadow-xs',
         )}
@@ -115,71 +148,158 @@ export function Sidebar({
           )}
         </div>
 
-        {/* Scrollable nav groups */}
-        <div className="flex-1 overflow-y-auto pr-1 py-4 scroll-thin">
-          {groups.map((group, groupIdx) => (
-            <div key={group.label ?? groupIdx} className={groupIdx > 0 ? 'mt-4' : ''}>
-              {group.label && !collapsed && (
-                <div className="px-2.5 pb-2 text-[10px] font-bold uppercase tracking-[0.1em] text-muted-foreground">
-                  {group.label}
-                </div>
-              )}
-              <ul className="space-y-1">
-                {group.items.map((item) => {
-                  const active =
-                    item.href === user.home
-                      ? pathname === item.href
-                      : pathname === item.href || pathname.startsWith(`${item.href}/`);
-                  const Icon = item.icon;
-                  return (
-                    <li key={`${group.label || 'nav'}-${item.label}-${item.href}`}>
-                      {item.locked ? (
-                        <div
-                          title={collapsed ? item.label : undefined}
-                          className="group relative flex flex-col gap-0.5 rounded-xl px-3 py-2 text-sm font-medium opacity-50 cursor-not-allowed text-muted-foreground"
-                        >
-                          <div className={cn('flex items-center gap-2.5', collapsed && 'justify-center')}>
-                            <Icon className="size-4 shrink-0" aria-hidden />
-                            {!collapsed && <span className="truncate">{item.label}</span>}
-                            {!collapsed && <Lock className="ml-auto size-3" aria-hidden />}
-                          </div>
-                        </div>
-                      ) : (
-                        <Link
-                          href={item.href}
-                          onClick={onClose}
-                          title={collapsed ? item.label : undefined}
-                          aria-current={active ? 'page' : undefined}
-                          className={cn(
-                            'group relative flex items-center gap-2.5 rounded-lg text-sm font-medium transition-colors duration-150',
-                            collapsed ? 'px-2 py-2 justify-center' : 'px-2.5 py-2',
-                            active
-                              ? 'bg-primary/10 text-primary font-semibold'
-                              : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground',
-                          )}
-                        >
-                          <Icon
-                            className={cn(
-                              'size-4 shrink-0 transition-colors',
-                              active ? 'text-primary' : 'text-muted-foreground group-hover:text-foreground',
-                            )}
-                            aria-hidden
-                          />
-                          {!collapsed && <span className="truncate">{item.label}</span>}
-                          {active && (
-                            <span
-                              className="absolute left-0 top-1/2 -translate-y-1/2 h-4 w-1 rounded-r-full bg-primary"
-                              aria-hidden="true"
-                            />
-                          )}
-                        </Link>
+        {/* Collapsible main tabs (6 / 6 / 5 / 5 / 6) */}
+        <div className="flex-1 overflow-y-auto pr-1 py-4 scroll-thin space-y-1.5">
+          {groups.map((group) => {
+            const groupActive = isGroupActive(pathname, group, user.home);
+            const isSingle = group.items.length === 1;
+            const firstItem = group.items[0];
+            const GroupIcon = group.icon ?? firstItem?.icon;
+            const isExpanded = Boolean(openGroups[group.label]) || groupActive;
+
+            // Single-item main tab: direct link (zero extra click friction)
+            if (isSingle && firstItem) {
+              const Icon = GroupIcon || firstItem.icon;
+              const active = isItemActive(pathname, firstItem, user.home);
+              return (
+                <div key={group.label} data-testid={`nav-group-${group.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}>
+                  <Link
+                    href={firstItem.href}
+                    onClick={onClose}
+                    title={collapsed ? group.label : undefined}
+                    aria-current={active ? 'page' : undefined}
+                    className={cn(
+                      'group relative flex items-center gap-2.5 rounded-xl text-sm font-semibold transition-colors duration-150',
+                      collapsed ? 'px-2 py-2.5 justify-center' : 'px-3 py-2.5',
+                      active
+                        ? 'bg-primary/10 text-primary'
+                        : 'text-foreground/85 hover:bg-muted/70 hover:text-foreground',
+                    )}
+                  >
+                    <Icon
+                      className={cn(
+                        'size-4 shrink-0 transition-colors',
+                        active ? 'text-primary' : 'text-muted-foreground group-hover:text-foreground',
                       )}
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          ))}
+                      aria-hidden
+                    />
+                    {!collapsed && <span className="truncate">{group.label}</span>}
+                    {active && (
+                      <span
+                        className="absolute left-0 top-1/2 -translate-y-1/2 h-5 w-1 rounded-r-full bg-primary"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </Link>
+                </div>
+              );
+            }
+
+            // Multi-item main tab: expandable/collapsible accordion group
+            return (
+              <div
+                key={group.label}
+                data-testid={`nav-group-${group.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
+                className="space-y-1"
+              >
+                {collapsed ? (
+                  <Link
+                    href={firstItem?.href || '#'}
+                    onClick={onClose}
+                    title={group.label}
+                    aria-current={groupActive ? 'page' : undefined}
+                    className={cn(
+                      'group relative flex items-center justify-center rounded-xl px-2 py-2.5 text-sm font-semibold transition-colors',
+                      groupActive
+                        ? 'bg-primary/10 text-primary'
+                        : 'text-foreground/85 hover:bg-muted/70 hover:text-foreground',
+                    )}
+                  >
+                    {GroupIcon && <GroupIcon className="size-4 shrink-0" aria-hidden />}
+                    {groupActive && (
+                      <span
+                        className="absolute left-0 top-1/2 -translate-y-1/2 h-5 w-1 rounded-r-full bg-primary"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </Link>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => toggleGroup(group.label)}
+                      aria-expanded={isExpanded}
+                      className={cn(
+                        'group relative flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-semibold transition-colors duration-150 text-left',
+                        groupActive
+                          ? 'bg-primary/8 text-primary'
+                          : 'text-foreground/85 hover:bg-muted/70 hover:text-foreground',
+                      )}
+                    >
+                      {GroupIcon && (
+                        <GroupIcon
+                          className={cn(
+                            'size-4 shrink-0 transition-colors',
+                            groupActive ? 'text-primary' : 'text-muted-foreground group-hover:text-foreground',
+                          )}
+                          aria-hidden
+                        />
+                      )}
+                      <span className="min-w-0 flex-1 truncate">{group.label}</span>
+                      <ChevronDown
+                        className={cn(
+                          'size-3.5 shrink-0 text-muted-foreground transition-transform duration-200',
+                          isExpanded && 'rotate-180',
+                        )}
+                        aria-hidden
+                      />
+                    </button>
+
+                    {isExpanded && (
+                      <ul className="ml-4 border-l border-border/80 pl-2.5 space-y-0.5">
+                        {group.items.map((item) => {
+                          const active = isItemActive(pathname, item, user.home);
+                          const Icon = item.icon;
+                          return (
+                            <li key={`${group.label}-${item.href}`}>
+                              {item.locked ? (
+                                <div className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium opacity-50 cursor-not-allowed text-muted-foreground">
+                                  <Icon className="size-3.5 shrink-0" aria-hidden />
+                                  <span className="truncate">{item.label}</span>
+                                  <Lock className="ml-auto size-3" aria-hidden />
+                                </div>
+                              ) : (
+                                <Link
+                                  href={item.href}
+                                  onClick={onClose}
+                                  aria-current={active ? 'page' : undefined}
+                                  className={cn(
+                                    'flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] font-medium transition-colors duration-150',
+                                    active
+                                      ? 'bg-primary/10 text-primary font-semibold'
+                                      : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground',
+                                  )}
+                                >
+                                  <Icon
+                                    className={cn(
+                                      'size-3.5 shrink-0',
+                                      active ? 'text-primary' : 'text-muted-foreground',
+                                    )}
+                                    aria-hidden
+                                  />
+                                  <span className="truncate">{item.label}</span>
+                                </Link>
+                              )}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </>
+                )}
+              </div>
+            );
+          })}
         </div>
 
         {/* User bar at bottom */}
@@ -207,3 +327,5 @@ export function Sidebar({
     </>
   );
 }
+
+export { Sidebar as PortalSidebar };

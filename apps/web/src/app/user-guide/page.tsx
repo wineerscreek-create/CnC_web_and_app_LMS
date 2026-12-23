@@ -3,400 +3,528 @@
 import * as React from 'react';
 import Link from 'next/link';
 import {
-  ArrowLeft,
-  ArrowRight,
+  Bookmark,
+  BookmarkCheck,
   BookOpen,
   ChevronLeft,
   ChevronRight,
-  ExternalLink,
-  GraduationCap,
-  HelpCircle,
   Home,
-  Info,
-  Lightbulb,
-  RotateCcw,
-  Sparkles,
+  List,
+  ShieldCheck,
 } from 'lucide-react';
 
-import { PortalPage } from '@/components/auth/route-guard';
+import { Button } from '@/components/ui/button';
 import { useAppSelector } from '@/store';
-import { ROLE_HOME, type Role } from '@/lib/roleRoutes';
-import { getUserGuide } from '@/data/userGuide';
-import { EEDI_INDEX_REGISTRY, type EediIndexEntry } from '@/data/eediIndexes';
-import { api } from '@/lib/api';
-import { GuideIcon } from '@/components/user-guide/GuideIcon';
-import { HorizontalModuleNav } from '@/components/user-guide/HorizontalModuleNav';
-import { GuideAccordion } from '@/components/user-guide/GuideAccordion';
-import { ManualSearchBar } from '@/components/user-guide/ManualSearchBar';
-import { ManualProgress } from '@/components/user-guide/ManualProgress';
-import { RoleSwitcher } from '@/components/user-guide/RoleSwitcher';
+import type { Role } from '@/lib/roleRoutes';
 
-const ALLOWED_ROLES: Role[] = ['STUDENT', 'TRAINER', 'HOD', 'ADMIN', 'SUPER_ADMIN'];
+interface BookChapter {
+  id: string;
+  number: number;
+  title: string;
+  summary: string;
+  paragraphs: string[];
+  steps?: string[];
+  tip?: string;
+}
 
-function UserGuideContent() {
+const LEARNER_CHAPTERS: BookChapter[] = [
+  {
+    id: 'welcome',
+    number: 1,
+    title: 'Welcome to SkillSharp',
+    summary: 'A friendly introduction to your learning companion.',
+    paragraphs: [
+      'Welcome! SkillSharp (Winners Creek LMS) helps you build practical communication, teamwork, interview, and workplace skills step by step.',
+      'You do not need any technical background to use this guide. Turn the pages just like a book whenever you want help finding a feature.',
+    ],
+    tip: 'Use the Table of Contents button at any time to jump straight to a chapter.',
+  },
+  {
+    id: 'create-account',
+    number: 2,
+    title: 'How to Create Your Account',
+    summary: 'Getting started as a new learner in a few easy minutes.',
+    paragraphs: ['If your college has not already created your account, you can sign up directly from the home page.'],
+    steps: [
+      'Select the "Get Started" button at the top of the home page.',
+      'Enter your full name, email address, and choose a strong password.',
+      'Confirm your email message if prompted, then sign in.',
+    ],
+  },
+  {
+    id: 'login',
+    number: 3,
+    title: 'How to Log In',
+    summary: 'Returning to your personal workspace safely.',
+    paragraphs: ['Whenever you return, click "Sign In" and enter the email address and password connected to your account.'],
+    steps: [
+      'Click "Sign In" on the home page.',
+      'Type your email and password.',
+      'If you forget your password, click "Forgot Password" to receive a reset email.',
+    ],
+  },
+  {
+    id: 'home-screen',
+    number: 4,
+    title: 'Understanding Your Home Screen',
+    summary: 'Finding your way around the six simple sections on the left.',
+    paragraphs: [
+      'After signing in, you will see a clean menu grouped into six sections: Overview, Curriculum, Labs & Simulations, Evaluation, Career & Comms, and Account & Billing.',
+      'On a phone or tablet, tap the menu button in the top-left corner to open or close the list.',
+    ],
+  },
+  {
+    id: 'courses',
+    number: 5,
+    title: 'Finding and Joining Courses',
+    summary: 'Discovering courses that match your goals.',
+    paragraphs: [
+      'You can explore recommended courses right on the public home page without logging in.',
+      'Once signed in, open Curriculum → Enrolled Courses to see all courses assigned to or joined by you.',
+    ],
+  },
+  {
+    id: 'lessons',
+    number: 6,
+    title: 'Watching Lessons',
+    summary: 'Learning comfortably at your own pace.',
+    paragraphs: [
+      'Open any enrolled course to view its modules and lessons in order. Completed lessons are marked so you can always pick up right where you left off.',
+    ],
+  },
+  {
+    id: 'live-classes',
+    number: 7,
+    title: 'Attending Live Classes',
+    summary: 'Joining real-time sessions with your faculty.',
+    paragraphs: [
+      'Open Curriculum → Live Sessions to see upcoming classes, dates, and join buttons. Join a few minutes early to check your audio.',
+    ],
+  },
+  {
+    id: 'ebooks',
+    number: 8,
+    title: 'Reading eBooks',
+    summary: 'Opening guides and reference books anytime.',
+    paragraphs: [
+      'Visit Curriculum → Resource Library to browse digital books and reading guides shared for your learning.',
+    ],
+  },
+  {
+    id: 'games',
+    number: 9,
+    title: 'Practicing and Playing Learning Games',
+    summary: 'Building confidence through interactive skill simulations.',
+    paragraphs: [
+      'Open Labs & Simulations → Skill Simulations to play games assigned to your batch. Upcoming games show their start date, active games can be launched right away, and ended games keep your past scores.',
+      'You will also see your own private Batch Rank, College Rank, and Global Rank—other learners’ personal details are never shown.',
+    ],
+  },
+  {
+    id: 'assessments',
+    number: 10,
+    title: 'Taking Assessments',
+    summary: 'How quizzes and evaluations work.',
+    paragraphs: [
+      'Open Evaluation → Assessments to check active and upcoming tests. Read the timer and rules before you begin, and submit your answers when ready.',
+    ],
+  },
+  {
+    id: 'results',
+    number: 11,
+    title: 'Understanding Your Results and Progress',
+    summary: 'Tracking your growth across 8 Pillars and 102 Parameters.',
+    paragraphs: [
+      'Your Competency Index (EEDI) shows your readiness across 8 pillars and 102 measurable parameters. Missing evidence is never counted as zero—it simply shows what has not been reviewed yet.',
+    ],
+  },
+  {
+    id: 'achievements',
+    number: 12,
+    title: 'Viewing Achievements',
+    summary: 'Celebrating badges and completed milestones.',
+    paragraphs: ['Open Evaluation → Credentials to view earned badges, milestones, and completed certificates.'],
+  },
+  {
+    id: 'career-tools',
+    number: 13,
+    title: 'Using Career Tools',
+    summary: 'Free resume check and course finder on the public home page.',
+    paragraphs: [
+      'The free ATS Resume Analyzer and Course Recommendation tool are available right on the public home page. Visitors without an account can run up to 3 free resume checks every 24 hours; resumes are never permanently saved.',
+    ],
+  },
+  {
+    id: 'profile',
+    number: 14,
+    title: 'Managing Your Profile',
+    summary: 'Updating your photo, password, and preferences.',
+    paragraphs: ['Use the menu at the top-right corner of the screen to change your photo, adjust your theme, open Account Settings, or sign out safely.'],
+  },
+  {
+    id: 'payments',
+    number: 15,
+    title: 'Understanding Payments and Fee Receipts',
+    summary: 'Checking invoices and downloading receipts.',
+    paragraphs: ['Open Account & Billing → Billing & Invoices to review verified payments, pending balances, and downloadable fee slips.'],
+  },
+  {
+    id: 'support',
+    number: 16,
+    title: 'Getting Help and Support',
+    summary: 'How to reach our team whenever you are stuck.',
+    paragraphs: ['Use the Help Center or Contact page from the bottom of any screen to ask questions, report an issue, or request assistance.'],
+  },
+  {
+    id: 'faq',
+    number: 17,
+    title: 'Frequently Asked Questions',
+    summary: 'Quick answers to common everyday questions.',
+    paragraphs: [
+      'Why is a game locked? Upcoming games open on their start date, and ended games close after their deadline.',
+      'Are my free resume uploads saved? No. Anonymous uploads are checked in memory and deleted right after your results appear.',
+    ],
+  },
+];
+
+const STAFF_CHAPTERS: Partial<Record<Role, BookChapter[]>> = {
+  TRAINER: [
+    {
+      id: 'staff-trainer',
+      number: 18,
+      title: 'Faculty Companion',
+      summary: 'Simple guide for managing cohorts, classes, and skill simulations.',
+      paragraphs: [
+        'Use Cohorts to view assigned learners and take attendance, Evaluation to manage assessments and assign simulations with custom CSV question templates, and Analytics to export progress reports.',
+      ],
+    },
+  ],
+  HOD: [
+    {
+      id: 'staff-hod',
+      number: 18,
+      title: 'Department Head (SPOC) Companion',
+      summary: 'Overseeing learners, faculty, attendance, and reports in your department.',
+      paragraphs: [
+        'Your workspace only displays records for your own department. Use Directory, Attendance, Performance, and Governance to review progress and download department summaries.',
+      ],
+    },
+  ],
+  ADMIN: [
+    {
+      id: 'staff-admin',
+      number: 18,
+      title: 'Institution Admin Companion',
+      summary: 'Managing departments, cohorts, users, billing, and reports.',
+      paragraphs: [
+        'Use Organization to set up departments and import CSV rosters, Identity & Access to assign roles, Analytics for EEDI and simulation insights, and Operations for billing and audit records.',
+      ],
+    },
+  ],
+  SUPER_ADMIN: [
+    {
+      id: 'staff-super-admin',
+      number: 18,
+      title: 'Platform Admin Companion',
+      summary: 'Managing tenants, catalog, quality, and platform operations.',
+      paragraphs: [
+        'Use Tenants for academic and corporate organizations, Catalog for courses/eBooks/simulations, Quality for EEDI benchmarks and testimonials, and Finance & Ops for revenue, services, and recruitment.',
+      ],
+    },
+  ],
+};
+
+function getChaptersForRole(role?: Role | null): BookChapter[] {
+  if (!role || role === 'STUDENT') return LEARNER_CHAPTERS;
+  const extra = STAFF_CHAPTERS[role] || [];
+  return [...LEARNER_CHAPTERS, ...extra];
+}
+
+export default function BookStyleUserGuidePage() {
   const user = useAppSelector((state) => state.auth.user);
-  const actualRole = (user?.role as Role) || 'STUDENT';
+  const role = (user?.role as Role | undefined) ?? 'STUDENT';
+  const chapters = React.useMemo(() => getChaptersForRole(role), [role]);
 
-  // Selected role for previewing (defaults to logged-in user's role)
-  const [selectedRole, setSelectedRole] = React.useState<Role>(actualRole);
+  // Page index: 0 = Cover Page, 1 = Table of Contents, 2..N+1 = Chapters
+  const totalPages = chapters.length + 2;
+  const [pageIdx, setPageIdx] = React.useState(0);
+  const [bookmarks, setBookmarks] = React.useState<string[]>([]);
+  const [showToc, setShowToc] = React.useState(false);
 
-  // Sync if actual role loads asynchronously
-  React.useEffect(() => {
-    if (user?.role && ALLOWED_ROLES.includes(user.role as Role)) {
-      setSelectedRole(user.role as Role);
-    }
-  }, [user?.role]);
-
-  // Load manual data for current selected role
-  const manual = React.useMemo(() => getUserGuide(selectedRole), [selectedRole]);
-  const modules = manual.modules;
-
-  // Active module ID
-  const [activeModuleId, setActiveModuleId] = React.useState<string>(() => modules[0]?.id ?? '');
-
-  // Reset active module when role changes
-  React.useEffect(() => {
-    if (modules.length > 0 && !modules.some((m) => m.id === activeModuleId)) {
-      setActiveModuleId(modules[0].id);
-    }
-  }, [modules, activeModuleId]);
-
-  // Read / completed modules tracking with localStorage persistence
-  const storageKey = `skillsharp_guide_read_${selectedRole}`;
-  const [readModuleIds, setReadModuleIds] = React.useState<Set<string>>(new Set());
-
+  // Restore saved page from URL ?chapter= or localStorage on mount
   React.useEffect(() => {
     try {
-      const stored = localStorage.getItem(storageKey);
-      if (stored) {
-        setReadModuleIds(new Set(JSON.parse(stored)));
-      } else {
-        setReadModuleIds(new Set());
+      const savedBm = localStorage.getItem('skillsharp_guide_bookmarks');
+      if (savedBm) setBookmarks(JSON.parse(savedBm));
+
+      const params = new URLSearchParams(window.location.search);
+      const chParam = params.get('chapter');
+      if (chParam) {
+        const idx = chapters.findIndex((c) => c.id === chParam);
+        if (idx >= 0) {
+          setPageIdx(idx + 2);
+          return;
+        }
+      }
+      const savedPage = Number(localStorage.getItem(`skillsharp_guide_page_${role}`));
+      if (!Number.isNaN(savedPage) && savedPage >= 0 && savedPage < totalPages) {
+        setPageIdx(savedPage);
       }
     } catch {
-      setReadModuleIds(new Set());
+      // ignore storage errors
     }
-  }, [storageKey]);
+  }, [chapters, role, totalPages]);
 
-  const saveReadModuleIds = (newSet: Set<string>) => {
-    setReadModuleIds(newSet);
+  const goToPage = (nextIdx: number) => {
+    const clamped = Math.max(0, Math.min(totalPages - 1, nextIdx));
+    setPageIdx(clamped);
+    setShowToc(false);
     try {
-      localStorage.setItem(storageKey, JSON.stringify(Array.from(newSet)));
+      localStorage.setItem(`skillsharp_guide_page_${role}`, String(clamped));
+      const url = new URL(window.location.href);
+      if (clamped >= 2) {
+        url.searchParams.set('chapter', chapters[clamped - 2].id);
+      } else {
+        url.searchParams.delete('chapter');
+      }
+      window.history.replaceState({}, '', url.toString());
     } catch {
-      // Ignore localStorage write errors
+      // ignore
     }
   };
 
-  const toggleCurrentModuleRead = () => {
-    if (!activeModuleId) return;
-    const next = new Set(readModuleIds);
-    if (next.has(activeModuleId)) {
-      next.delete(activeModuleId);
-    } else {
-      next.add(activeModuleId);
-    }
-    saveReadModuleIds(next);
-  };
+  const currentChapter = pageIdx >= 2 ? chapters[pageIdx - 2] : null;
+  const isBookmarked = currentChapter ? bookmarks.includes(currentChapter.id) : false;
 
-  const resetProgress = () => {
-    saveReadModuleIds(new Set());
-  };
-
-  // Find active module object
-  const activeModule = modules.find((m) => m.id === activeModuleId) ?? modules[0];
-  const activeModuleIndex = modules.findIndex((m) => m.id === activeModuleId);
-
-  // Load live EEDI index registry when viewing the trainer EEDI Score Indexes section
-  const [eediIndexes, setEediIndexes] = React.useState<EediIndexEntry[]>(EEDI_INDEX_REGISTRY);
-  const [eediFilter, setEediFilter] = React.useState('');
-
-  React.useEffect(() => {
-    if (activeModuleId !== 'trainer-eedi-indexes') return;
-    if (!user?.role || !['TRAINER', 'ADMIN', 'SUPER_ADMIN'].includes(user.role)) return;
-    let cancelled = false;
-    api
-      .get<{ indexes?: EediIndexEntry[]; data?: { indexes: EediIndexEntry[] } }>('/trainer/eedi-indexes')
-      .then((res) => {
-        const list = res?.data?.indexes || res?.indexes;
-        if (!cancelled && list?.length) {
-          setEediIndexes(list);
-        }
-      })
-      .catch(() => {
-        // Fallback to DB-generated static registry
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeModuleId, user?.role]);
-
-  const filteredEediIndexes = React.useMemo(() => {
-    const q = eediFilter.trim().toLowerCase();
-    if (!q) return eediIndexes;
-    return eediIndexes.filter(
-      (item) =>
-        item.name.toLowerCase().includes(q) ||
-        item.code.toLowerCase().includes(q) ||
-        item.pillar.toLowerCase().includes(q) ||
-        item.description.toLowerCase().includes(q)
-    );
-  }, [eediIndexes, eediFilter]);
-
-  // Prev / Next module navigation
-  const prevModule = activeModuleIndex > 0 ? modules[activeModuleIndex - 1] : null;
-  const nextModule = activeModuleIndex < modules.length - 1 ? modules[activeModuleIndex + 1] : null;
-
-  // Jump from search result or related feature click
-  const handleSelectSearchResult = (moduleId: string, faqId?: string) => {
-    setActiveModuleId(moduleId);
-  };
-
-  const handleNavigateToFeature = (featureTitle: string) => {
-    const target = modules.find(
-      (m) =>
-        m.title.toLowerCase().includes(featureTitle.toLowerCase()) ||
-        featureTitle.toLowerCase().includes(m.title.toLowerCase())
-    );
-    if (target) {
-      setActiveModuleId(target.id);
+  const toggleBookmark = () => {
+    if (!currentChapter) return;
+    const next = isBookmarked
+      ? bookmarks.filter((id) => id !== currentChapter.id)
+      : [...bookmarks, currentChapter.id];
+    setBookmarks(next);
+    try {
+      localStorage.setItem('skillsharp_guide_bookmarks', JSON.stringify(next));
+    } catch {
+      // ignore
     }
   };
 
-  const homeRoute = ROLE_HOME[actualRole] ?? '/student/dashboard';
+  const progressPct = Math.round(((pageIdx + 1) / totalPages) * 100);
 
   return (
-    <div className="mx-auto w-full max-w-7xl space-y-6 pb-16">
-      {/* Top Banner & Header */}
-      <div className="relative overflow-hidden rounded-2xl border border-border/80 bg-linear-to-r from-card via-card to-primary/5 p-5 shadow-xs sm:p-6">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-2">
-              <Link
-                href={homeRoute}
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-colors"
-              >
-                <ArrowLeft className="size-3.5" />
-                <span>Back to Dashboard</span>
+    <div className="min-h-screen bg-[#faf7f2] dark:bg-background text-foreground px-4 py-6 sm:px-6 sm:py-10">
+      <div className="mx-auto max-w-3xl space-y-5">
+        {/* Top bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Button asChild variant="secondary" size="sm" className="rounded-xl">
+              <Link href="/">
+                <Home className="size-3.5 mr-1" /> Home
               </Link>
-              <span className="text-muted-foreground/40">•</span>
-              <span className="inline-flex items-center gap-1 rounded-md bg-primary/10 px-2 py-0.5 text-2xs font-bold text-primary uppercase tracking-wider">
-                <BookOpen className="size-3" />
-                {manual.roleLabel} Manual
-              </span>
-            </div>
-
-            <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-foreground">
-              {manual.portalTitle}
-            </h1>
-            <p className="max-w-2xl text-xs sm:text-sm text-muted-foreground leading-relaxed">
-              {manual.description}
-            </p>
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => setShowToc((prev) => !prev)}
+              className="rounded-xl"
+            >
+              <List className="size-3.5 mr-1" /> Contents
+            </Button>
           </div>
 
-          {/* Search bar & Role Preview Switcher */}
-          <div className="flex flex-col items-start md:items-end gap-2.5 w-full md:w-auto">
-            <RoleSwitcher
-              currentRole={actualRole}
-              selectedRole={selectedRole}
-              onRoleChange={(r) => setSelectedRole(r)}
-            />
-            <ManualSearchBar
-              modules={modules}
-              onSelectResult={handleSelectSearchResult}
-            />
+          <div className="flex items-center gap-3 text-xs font-semibold text-muted-foreground">
+            <span data-testid="guide-page-indicator">
+              Page {pageIdx + 1} of {totalPages}
+            </span>
+            {currentChapter && (
+              <button
+                type="button"
+                onClick={toggleBookmark}
+                aria-label={isBookmarked ? 'Remove bookmark' : 'Bookmark this chapter'}
+                className="inline-flex items-center gap-1 rounded-lg border border-border bg-card px-2.5 py-1 text-foreground hover:bg-muted transition-colors"
+              >
+                {isBookmarked ? (
+                  <BookmarkCheck className="size-3.5 text-primary" />
+                ) : (
+                  <Bookmark className="size-3.5" />
+                )}
+                <span>{isBookmarked ? 'Saved' : 'Bookmark'}</span>
+              </button>
+            )}
           </div>
         </div>
 
         {/* Reading Progress */}
-        <div className="mt-5 pt-4 border-t border-border/60">
-          <ManualProgress
-            totalModules={modules.length}
-            completedCount={readModuleIds.size}
-            isCurrentModuleRead={readModuleIds.has(activeModuleId)}
-            onToggleCurrentModuleRead={toggleCurrentModuleRead}
-            onResetProgress={resetProgress}
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-border/60">
+          <div
+            className="h-full bg-primary transition-all duration-300"
+            style={{ width: `${progressPct}%` }}
+            aria-label={`Reading progress: ${progressPct}%`}
           />
         </div>
-      </div>
 
-      {/* Horizontal Module Navigation (Strict 1:1 Page Mapping) */}
-      <section aria-label="Page Modules Navigation">
-        <HorizontalModuleNav
-          modules={modules}
-          activeModuleId={activeModuleId}
-          readModuleIds={readModuleIds}
-          onSelectModule={(id) => setActiveModuleId(id)}
-        />
-      </section>
+        {/* Optional floating Contents drawer */}
+        {showToc && (
+          <div className="rounded-3xl border border-border bg-card p-5 shadow-lg space-y-3">
+            <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+              Table of Contents
+            </p>
+            <div className="grid gap-1.5 sm:grid-cols-2">
+              {chapters.map((ch, idx) => (
+                <button
+                  key={ch.id}
+                  type="button"
+                  onClick={() => goToPage(idx + 2)}
+                  className={`flex items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors ${
+                    pageIdx === idx + 2
+                      ? 'bg-primary/10 text-primary font-bold'
+                      : 'hover:bg-muted text-foreground'
+                  }`}
+                >
+                  <span className="truncate">
+                    {ch.number}. {ch.title}
+                  </span>
+                  {bookmarks.includes(ch.id) && (
+                    <BookmarkCheck className="size-3.5 text-primary shrink-0 ml-1" />
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
-      {/* Active Module Detailed Workspace */}
-      {activeModule && (
-        <div className="space-y-6">
-          {/* Module Banner */}
-          <div className="rounded-2xl border border-border/80 bg-card p-5 shadow-xs sm:p-6">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div className="flex items-start gap-4">
-                <div className="flex size-12 shrink-0 items-center justify-center rounded-2xl bg-primary/10 text-primary shadow-xs">
-                  <GuideIcon name={activeModule.iconName} className="size-6" />
-                </div>
-                <div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-2xs font-mono font-bold bg-muted px-2 py-0.5 rounded text-muted-foreground">
-                      Module {String(activeModuleIndex + 1).padStart(2, '0')} of{' '}
-                      {String(modules.length).padStart(2, '0')}
-                    </span>
-                    <h2 className="text-lg sm:text-xl font-bold text-foreground">
-                      {activeModule.title}
-                    </h2>
-                  </div>
-                  <p className="mt-1 text-xs sm:text-sm text-muted-foreground leading-relaxed max-w-3xl">
-                    {activeModule.description}
-                  </p>
-                </div>
+        {/* Book Page Surface */}
+        <article className="min-h-[440px] rounded-3xl border border-border bg-card p-7 sm:p-12 shadow-card transition-all duration-300 flex flex-col justify-between">
+          {pageIdx === 0 && (
+            <div className="flex flex-1 flex-col items-center justify-center text-center space-y-5 py-8">
+              <div className="size-16 rounded-2xl bg-primary/10 border border-primary/20 flex items-center justify-center text-primary">
+                <BookOpen className="size-8" />
+              </div>
+              <p className="text-xs font-bold uppercase tracking-[0.2em] text-muted-foreground">
+                Digital Handbook
+              </p>
+              <h1 className="font-serif text-3xl sm:text-5xl font-bold text-heading leading-tight">
+                Your Friendly Guide to SkillSharp
+              </h1>
+              <p className="max-w-md text-sm sm:text-base text-muted-foreground leading-relaxed">
+                A simple, step-by-step book written in everyday English for learners and educators. Turn the page to begin.
+              </p>
+              <Button
+                type="button"
+                variant="primary"
+                size="lg"
+                onClick={() => goToPage(1)}
+                className="rounded-2xl font-bold mt-2"
+              >
+                Open Table of Contents
+                <ChevronRight className="size-4 ml-1" />
+              </Button>
+            </div>
+          )}
+
+          {pageIdx === 1 && (
+            <div className="space-y-6">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-widest text-muted-foreground">
+                  Table of Contents
+                </p>
+                <h1 className="mt-1 font-serif text-2xl sm:text-3xl font-bold text-heading">
+                  Chapters
+                </h1>
+              </div>
+              <ol className="space-y-2">
+                {chapters.map((ch, idx) => (
+                  <li key={ch.id}>
+                    <button
+                      type="button"
+                      onClick={() => goToPage(idx + 2)}
+                      className="flex w-full items-baseline justify-between gap-4 border-b border-dashed border-border pb-2 text-left text-sm hover:text-primary transition-colors"
+                    >
+                      <span className="font-medium">
+                        Chapter {ch.number}: {ch.title}
+                      </span>
+                      <span className="text-xs font-mono text-muted-foreground shrink-0">
+                        p. {idx + 3}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
+
+          {currentChapter && (
+            <div className="space-y-6">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-widest text-primary">
+                  Chapter {currentChapter.number}
+                </p>
+                <h1 className="mt-1 font-serif text-2xl sm:text-3xl font-bold text-heading">
+                  {currentChapter.title}
+                </h1>
+                <p className="mt-1.5 text-sm italic text-muted-foreground">
+                  {currentChapter.summary}
+                </p>
               </div>
 
-              {/* Direct Jump to Actual LMS Page */}
-              <Link
-                href={activeModule.pageRoute}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-border bg-background px-4 py-2 text-xs font-semibold text-foreground hover:bg-muted hover:border-primary/40 shadow-xs transition-all active:scale-95 shrink-0"
-              >
-                <span>Open {activeModule.title} Page</span>
-                <ExternalLink className="size-3.5 text-muted-foreground" />
-              </Link>
-            </div>
+              <div className="space-y-4 text-base leading-relaxed text-foreground/90 font-serif">
+                {currentChapter.paragraphs.map((p, i) => (
+                  <p key={i}>{p}</p>
+                ))}
+              </div>
 
-            {/* Quick Tips Box */}
-            {activeModule.quickTips && activeModule.quickTips.length > 0 && (
-              <div className="mt-4 rounded-xl border border-primary/20 bg-primary/5 p-3.5">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-primary mb-2">
-                  <Lightbulb className="size-3.5" />
-                  <span>Instructor Tips &amp; Best Practices</span>
-                </div>
-                <ul className="grid grid-cols-1 md:grid-cols-3 gap-2">
-                  {activeModule.quickTips.map((tip, tIdx) => (
-                    <li
-                      key={tIdx}
-                      className="flex items-start gap-2 text-2xs text-foreground/90 leading-relaxed bg-background/60 rounded-lg p-2 border border-border/40"
-                    >
-                      <span className="text-primary font-bold">•</span>
-                      <span>{tip}</span>
+              {currentChapter.steps && currentChapter.steps.length > 0 && (
+                <ol className="space-y-2 rounded-2xl bg-muted/40 border border-border p-5 text-sm text-foreground list-decimal pl-9">
+                  {currentChapter.steps.map((s, i) => (
+                    <li key={i} className="leading-relaxed">
+                      {s}
                     </li>
                   ))}
-                </ul>
-              </div>
-            )}
-          </div>
+                </ol>
+              )}
 
-          {/* Submodules / Feature Accordions */}
-          <div className="rounded-2xl border border-border/80 bg-card p-5 shadow-xs sm:p-6 space-y-6">
-            <GuideAccordion
-              faqs={activeModule.faqs}
-              onNavigateToModule={handleNavigateToFeature}
-            />
-
-            {activeModule.id === 'trainer-eedi-indexes' && (
-              <div className="space-y-3 border-t border-border pt-5">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <h3 className="text-sm font-bold text-foreground">
-                      Available EEDI Score Indexes ({filteredEediIndexes.length})
-                    </h3>
-                    <p className="text-xs text-muted-foreground">
-                      Generated from <code>evaluation_parameters</code>. Enter the Exact Code in your CSV <code>eedi_parameters</code> column.
-                    </p>
-                  </div>
-                  <input
-                    type="text"
-                    value={eediFilter}
-                    onChange={(e) => setEediFilter(e.target.value)}
-                    placeholder="Filter by code, name, or pillar..."
-                    className="h-8 w-full sm:w-64 rounded-lg border border-border bg-background px-3 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                  />
+              {currentChapter.tip && (
+                <div className="rounded-2xl border border-accent/30 bg-accent/10 p-4 text-xs text-foreground">
+                  <strong>Helpful Tip:</strong> {currentChapter.tip}
                 </div>
-                <div className="overflow-x-auto rounded-xl border border-border">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-muted/60 text-muted-foreground border-b border-border">
-                      <tr>
-                        <th className="p-2.5 font-semibold">EEDI Index Name</th>
-                        <th className="p-2.5 font-semibold">Exact Code</th>
-                        <th className="p-2.5 font-semibold">Database ID</th>
-                        <th className="p-2.5 font-semibold">Description</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border">
-                      {filteredEediIndexes.map((item) => (
-                        <tr key={item.code} className="hover:bg-muted/30">
-                          <td className="p-2.5 font-medium text-foreground">{item.name}</td>
-                          <td className="p-2.5 font-mono font-bold text-primary">{item.code}</td>
-                          <td className="p-2.5 font-mono text-muted-foreground">
-                            {item.databaseId ?? '— (PK: code)'}
-                          </td>
-                          <td className="p-2.5 text-muted-foreground">{item.description}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+          )}
 
-          {/* Bottom Module Pagination Controls */}
-          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
-            {prevModule ? (
-              <button
-                type="button"
-                onClick={() => setActiveModuleId(prevModule.id)}
-                className="flex w-full sm:w-auto items-center gap-2 rounded-xl border border-border bg-card px-4 py-2.5 text-xs font-semibold text-foreground hover:bg-muted transition-all active:scale-95 shadow-xs text-left"
-              >
-                <ChevronLeft className="size-4 text-muted-foreground shrink-0" />
-                <div className="min-w-0">
-                  <span className="block text-2xs text-muted-foreground">Previous Module</span>
-                  <span className="block truncate font-bold text-foreground">
-                    {prevModule.title}
-                  </span>
-                </div>
-              </button>
-            ) : (
-              <div />
-            )}
-
-            <Link
-              href={homeRoute}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-border/80 bg-muted/40 px-3.5 py-2 text-xs font-semibold text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+          {/* Page Turn Footer */}
+          <div className="mt-10 flex items-center justify-between border-t border-border pt-5">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={pageIdx === 0}
+              onClick={() => goToPage(pageIdx - 1)}
+              className="rounded-xl"
             >
-              <Home className="size-3.5" />
-              <span>Return to Dashboard</span>
-            </Link>
+              <ChevronLeft className="size-4 mr-1" /> Previous Page
+            </Button>
 
-            {nextModule ? (
-              <button
-                type="button"
-                onClick={() => setActiveModuleId(nextModule.id)}
-                className="flex w-full sm:w-auto items-center justify-end gap-2 rounded-xl border border-primary/30 bg-primary/5 px-4 py-2.5 text-xs font-semibold text-primary hover:bg-primary/10 transition-all active:scale-95 shadow-xs text-right"
-              >
-                <div className="min-w-0">
-                  <span className="block text-2xs text-muted-foreground">Next Module</span>
-                  <span className="block truncate font-bold text-primary">
-                    {nextModule.title}
-                  </span>
-                </div>
-                <ChevronRight className="size-4 text-primary shrink-0" />
-              </button>
-            ) : (
-              <div />
-            )}
+            <span className="text-xs text-muted-foreground flex items-center gap-1">
+              <ShieldCheck className="size-3.5 text-primary" />
+              <Link href="/privacy-policy" className="hover:underline">
+                Privacy Policy
+              </Link>
+            </span>
+
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              disabled={pageIdx === totalPages - 1}
+              onClick={() => goToPage(pageIdx + 1)}
+              className="rounded-xl"
+            >
+              Next Page <ChevronRight className="size-4 ml-1" />
+            </Button>
           </div>
-        </div>
-      )}
+        </article>
+      </div>
     </div>
-  );
-}
-
-export default function UserGuidePage() {
-  return (
-    <PortalPage allow={ALLOWED_ROLES} searchPlaceholder="Search LMS manual...">
-      <UserGuideContent />
-    </PortalPage>
   );
 }

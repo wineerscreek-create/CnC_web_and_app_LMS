@@ -8,33 +8,15 @@ import * as React from 'react';
 import { Button } from '@/components/ui/button';
 import { CNCLogo } from '@/components/ui/CNCLogo';
 import { ThemeToggle } from '@/components/ui/ThemeToggle';
+import { PUBLIC_NAV_ITEMS } from '@/lib/nav';
 import { getRoleHome } from '@/lib/roleRoutes';
 import { cn } from '@/lib/cn';
 import { useAppSelector } from '@/store';
 
-const PRIMARY_LINKS = [
-  { label: 'Curriculum', href: '/courses' },
-  { label: 'Platform Suite', href: '/services' },
-  { label: 'Resource Library', href: '/ebooks' },
-  { label: 'Faculty', href: '/trainers' },
-];
-
-const ABOUT_DROPDOWN_LINKS = [
-  { label: 'About', href: '/about' },
-  { label: 'Careers', href: '/about/careers' },
-  { label: 'Case Studies', href: '/testimonials' },
-  { label: 'Notices', href: '/announcements' },
-];
-
-const SECONDARY_LINKS = [
-  { label: 'Help Center', href: '/faq' },
-  { label: 'Contact', href: '/contact' },
-];
-
 export function SiteHeader() {
   const pathname = usePathname();
   const [open, setOpen] = React.useState(false);
-  const [aboutOpen, setAboutOpen] = React.useState(false);
+  const [openDropdown, setOpenDropdown] = React.useState<string | null>(null);
   const [scrolled, setScrolled] = React.useState(false);
   const dropdownRef = React.useRef<HTMLDivElement | null>(null);
   const { status, user } = useAppSelector((state) => state.auth);
@@ -50,12 +32,12 @@ export function SiteHeader() {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setOpen(false);
-        setAboutOpen(false);
+        setOpenDropdown(null);
       }
     };
     const handleClickOutside = (e: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
-        setAboutOpen(false);
+        setOpenDropdown(null);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -65,8 +47,6 @@ export function SiteHeader() {
       document.removeEventListener('mousedown', handleClickOutside);
     };
   }, []);
-
-  const aboutActive = ABOUT_DROPDOWN_LINKS.some((item) => pathname.startsWith(item.href));
 
   return (
     <header
@@ -89,94 +69,78 @@ export function SiteHeader() {
           <CNCLogo variant="header" priority />
         </Link>
 
-        {/* Desktop Navigation */}
-        <nav aria-label="Main Navigation" className="hidden items-center gap-1 lg:flex">
-          {PRIMARY_LINKS.map((link) => {
-            const active = pathname.startsWith(link.href);
+        {/* Desktop Navigation — exactly 5 main items */}
+        <nav aria-label="Main Navigation" className="hidden items-center gap-1 lg:flex" ref={dropdownRef}>
+          {PUBLIC_NAV_ITEMS.map((item) => {
+            if (!item.children) {
+              const active = Boolean(item.href && pathname.startsWith(item.href));
+              return (
+                <Link
+                  key={item.label}
+                  href={item.href || '/'}
+                  aria-current={active ? 'page' : undefined}
+                  className={cn(
+                    'relative rounded-xl px-3.5 py-1.5 text-xs font-semibold tracking-wide transition-all duration-200 select-none',
+                    active
+                      ? 'bg-accent text-accent-foreground shadow-xs border border-accent/40 font-bold'
+                      : 'text-foreground/80 hover:bg-muted hover:text-foreground',
+                  )}
+                >
+                  {item.label}
+                </Link>
+              );
+            }
+
+            const groupActive = item.children.some((c) => pathname.startsWith(c.href));
+            const isOpen = openDropdown === item.label;
             return (
-              <Link
-                key={link.href}
-                href={link.href}
-                aria-current={active ? 'page' : undefined}
-                className={cn(
-                  'relative rounded-xl px-3 py-1.5 text-xs font-semibold tracking-wide transition-all duration-200 select-none',
-                  active
-                    ? 'bg-accent text-accent-foreground shadow-xs border border-accent/40 font-bold'
-                    : 'text-foreground/80 hover:bg-muted hover:text-foreground',
+              <div key={item.label} className="relative">
+                <button
+                  type="button"
+                  aria-expanded={isOpen}
+                  aria-haspopup="menu"
+                  onClick={() => setOpenDropdown((prev) => (prev === item.label ? null : item.label))}
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-xl px-3.5 py-1.5 text-xs font-semibold tracking-wide transition-all duration-200 select-none',
+                    groupActive
+                      ? 'bg-accent text-accent-foreground shadow-xs border border-accent/40 font-bold'
+                      : 'text-foreground/80 hover:bg-muted hover:text-foreground',
+                  )}
+                >
+                  <span>{item.label}</span>
+                  <ChevronDown
+                    className={cn('size-3.5 transition-transform', isOpen && 'rotate-180')}
+                    aria-hidden
+                  />
+                </button>
+
+                {isOpen && (
+                  <div
+                    role="menu"
+                    className="absolute left-0 top-full mt-2 w-48 rounded-2xl border border-border bg-card p-1.5 shadow-xl backdrop-blur-xl z-50"
+                  >
+                    {item.children.map((child) => {
+                      const active = pathname === child.href || (child.href !== '/about' && pathname.startsWith(child.href));
+                      return (
+                        <Link
+                          key={child.href}
+                          href={child.href}
+                          role="menuitem"
+                          onClick={() => setOpenDropdown(null)}
+                          className={cn(
+                            'block rounded-xl px-3 py-2 text-xs font-semibold transition-colors',
+                            active
+                              ? 'bg-accent text-accent-foreground font-bold'
+                              : 'text-foreground/85 hover:bg-muted hover:text-foreground',
+                          )}
+                        >
+                          {child.label}
+                        </Link>
+                      );
+                    })}
+                  </div>
                 )}
-              >
-                {link.label}
-              </Link>
-            );
-          })}
-
-          {/* About Dropdown */}
-          <div ref={dropdownRef} className="relative">
-            <button
-              type="button"
-              aria-expanded={aboutOpen}
-              aria-haspopup="menu"
-              onClick={() => setAboutOpen((prev) => !prev)}
-              className={cn(
-                'inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs font-semibold tracking-wide transition-all duration-200 select-none',
-                aboutActive
-                  ? 'bg-accent text-accent-foreground shadow-xs border border-accent/40 font-bold'
-                  : 'text-foreground/80 hover:bg-muted hover:text-foreground',
-              )}
-            >
-              <span>About</span>
-              <ChevronDown
-                className={cn('size-3.5 transition-transform', aboutOpen && 'rotate-180')}
-                aria-hidden
-              />
-            </button>
-
-            {aboutOpen && (
-              <div
-                role="menu"
-                className="absolute left-0 top-full mt-2 w-48 rounded-2xl border border-border bg-card p-1.5 shadow-xl backdrop-blur-xl z-50"
-              >
-                {ABOUT_DROPDOWN_LINKS.map((item) => {
-                  const active = pathname === item.href || (item.href !== '/about' && pathname.startsWith(item.href));
-                  return (
-                    <Link
-                      key={item.href}
-                      href={item.href}
-                      role="menuitem"
-                      onClick={() => setAboutOpen(false)}
-                      className={cn(
-                        'block rounded-xl px-3 py-2 text-xs font-semibold transition-colors',
-                        active
-                          ? 'bg-accent text-accent-foreground font-bold'
-                          : 'text-foreground/85 hover:bg-muted hover:text-foreground',
-                      )}
-                    >
-                      {item.label}
-                    </Link>
-                  );
-                })}
               </div>
-            )}
-          </div>
-
-          <span className="mx-1 h-4 w-px bg-border" aria-hidden />
-
-          {SECONDARY_LINKS.map((link) => {
-            const active = pathname.startsWith(link.href);
-            return (
-              <Link
-                key={link.href}
-                href={link.href}
-                aria-current={active ? 'page' : undefined}
-                className={cn(
-                  'relative rounded-xl px-3 py-1.5 text-xs font-semibold tracking-wide transition-all duration-200 select-none',
-                  active
-                    ? 'bg-accent text-accent-foreground shadow-xs border border-accent/40 font-bold'
-                    : 'text-muted-foreground hover:bg-muted hover:text-foreground',
-                )}
-              >
-                {link.label}
-              </Link>
             );
           })}
         </nav>
@@ -231,23 +195,20 @@ export function SiteHeader() {
         </div>
       </div>
 
-      {/* Mobile Glass Navigation Drawer (mirrors desktop IA) */}
+      {/* Mobile Glass Navigation Drawer — mirrors the 5 main items */}
       {open && (
         <div className="fixed inset-x-0 top-[65px] z-50 p-4 lg:hidden">
           <nav
             aria-label="Mobile Navigation"
-            className="mx-auto max-w-md max-h-[80vh] overflow-y-auto rounded-3xl border border-border bg-card/95 p-5 shadow-2xl backdrop-blur-2xl animate-enter space-y-3"
+            className="mx-auto max-w-md max-h-[80vh] overflow-y-auto rounded-3xl border border-border bg-card/95 p-5 shadow-2xl backdrop-blur-2xl animate-enter space-y-2"
           >
-            <div className="space-y-1">
-              <p className="px-3 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                Explore
-              </p>
-              {PRIMARY_LINKS.map((link) => {
-                const active = pathname.startsWith(link.href);
+            {PUBLIC_NAV_ITEMS.map((item) => {
+              if (!item.children) {
+                const active = Boolean(item.href && pathname.startsWith(item.href));
                 return (
                   <Link
-                    key={link.href}
-                    href={link.href}
+                    key={item.label}
+                    href={item.href || '/'}
                     onClick={() => setOpen(false)}
                     className={cn(
                       'block rounded-2xl px-4 py-2 text-sm font-semibold transition-colors',
@@ -256,59 +217,36 @@ export function SiteHeader() {
                         : 'text-foreground hover:bg-muted',
                     )}
                   >
-                    {link.label}
+                    {item.label}
                   </Link>
                 );
-              })}
-            </div>
-
-            <div className="space-y-1 pt-2 border-t border-border">
-              <p className="px-3 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                About
-              </p>
-              {ABOUT_DROPDOWN_LINKS.map((link) => {
-                const active = pathname === link.href || (link.href !== '/about' && pathname.startsWith(link.href));
-                return (
-                  <Link
-                    key={link.href}
-                    href={link.href}
-                    onClick={() => setOpen(false)}
-                    className={cn(
-                      'block rounded-2xl px-4 py-2 text-sm font-semibold transition-colors',
-                      active
-                        ? 'bg-accent text-accent-foreground font-bold'
-                        : 'text-foreground hover:bg-muted',
-                    )}
-                  >
-                    {link.label}
-                  </Link>
-                );
-              })}
-            </div>
-
-            <div className="space-y-1 pt-2 border-t border-border">
-              <p className="px-3 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                Support
-              </p>
-              {SECONDARY_LINKS.map((link) => {
-                const active = pathname.startsWith(link.href);
-                return (
-                  <Link
-                    key={link.href}
-                    href={link.href}
-                    onClick={() => setOpen(false)}
-                    className={cn(
-                      'block rounded-2xl px-4 py-2 text-sm font-semibold transition-colors',
-                      active
-                        ? 'bg-accent text-accent-foreground font-bold'
-                        : 'text-foreground hover:bg-muted',
-                    )}
-                  >
-                    {link.label}
-                  </Link>
-                );
-              })}
-            </div>
+              }
+              return (
+                <div key={item.label} className="space-y-1 pt-2 border-t border-border">
+                  <p className="px-4 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                    {item.label}
+                  </p>
+                  {item.children.map((child) => {
+                    const active = pathname === child.href || (child.href !== '/about' && pathname.startsWith(child.href));
+                    return (
+                      <Link
+                        key={child.href}
+                        href={child.href}
+                        onClick={() => setOpen(false)}
+                        className={cn(
+                          'block rounded-2xl px-4 py-2 text-sm font-semibold transition-colors',
+                          active
+                            ? 'bg-accent text-accent-foreground font-bold'
+                            : 'text-foreground hover:bg-muted',
+                        )}
+                      >
+                        {child.label}
+                      </Link>
+                    );
+                  })}
+                </div>
+              );
+            })}
 
             <div className="pt-3 border-t border-border flex flex-col gap-2">
               {status === 'authenticated' && user ? (
@@ -345,6 +283,7 @@ export function SiteHeader() {
   );
 }
 
+export { SiteHeader as PublicNavigation };
 export { SiteFooter } from './SiteFooter';
 import { SiteFooter } from './SiteFooter';
 import { PublicSiteBackground } from '@/components/3d';

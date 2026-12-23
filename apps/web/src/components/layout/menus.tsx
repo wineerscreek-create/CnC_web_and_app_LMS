@@ -203,10 +203,6 @@ export function ProfileMenu({ user }: { user: SessionUser }) {
                   Edit Profile
                 </Link>
               </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => setAvatarModalOpen(true)}>
-                <Camera aria-hidden />
-                Change Profile Photo
-              </DropdownMenuItem>
               <DropdownMenuSeparator />
             </>
           )}

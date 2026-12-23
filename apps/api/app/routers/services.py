@@ -409,7 +409,6 @@ async def track_service_request(
         d["updated_at"] = d["updated_at"].isoformat()
         return {"success": True, "data": d}
 
-
 @router.get("/requests/my")
 async def my_service_requests(ctx: ScopeContext = Depends(require_role(Role.STUDENT, Role.TRAINER, Role.HOD, Role.ADMIN, Role.SUPER_ADMIN))) -> dict[str, Any]:
     """List service requests submitted by the authenticated user."""
@@ -508,3 +507,366 @@ async def admin_update_service_request(
             d["assigned_to_user_id"] = str(d["assigned_to_user_id"])
         d["updated_at"] = d["updated_at"].isoformat()
         return {"success": True, "data": d}
+
+
+# ---------------------------------------------------------------------------
+# Public Anonymous Tools: Resume Analyzer (3/24h IP-hash quota) & Course Recommender
+# ---------------------------------------------------------------------------
+
+import hashlib
+import hmac
+import ipaddress
+
+from app.core.config import settings
+from app.core.errors import AppError
+from app.core.redis_client import get_redis
+from app.services.resume_ats_service import analyze_resume_ats
+from app.services.roles_data import ROLES_DATABASE
+
+ANON_RESUME_LIMIT = 3
+ANON_RESUME_WINDOW_SECONDS = 86400  # 24-hour rolling/fixed expiry window
+MAX_RESUME_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
+ALLOWED_RESUME_EXTENSIONS = (".pdf", ".docx", ".txt")
+
+from app.core.errors import ServiceUnavailable
+
+
+# Truly atomic Redis Lua script executed single-threaded on production Redis:
+# 1. Self-heals any existing key missing TTL (ttl == -1).
+# 2. Rejects immediately when count >= limit (never increments past limit).
+# 3. Increments and initializes TTL atomically on creation.
+_LUA_RESERVE_RESUME_SLOT = """
+local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+local limit = tonumber(ARGV[1])
+local ttl_window = tonumber(ARGV[2])
+if current > 0 and redis.call('TTL', KEYS[1]) == -1 then
+  redis.call('EXPIRE', KEYS[1], ttl_window)
+end
+if current >= limit then
+  return {-1, redis.call('TTL', KEYS[1])}
+end
+local next_val = redis.call('INCR', KEYS[1])
+if next_val == 1 or redis.call('TTL', KEYS[1]) == -1 then
+  redis.call('EXPIRE', KEYS[1], ttl_window)
+end
+return {next_val, redis.call('TTL', KEYS[1])}
+"""
+
+
+class _LoginRequiredRateLimit(AppError):
+    code = "LOGIN_REQUIRED"
+    http_status = 429
+    message = "You have used all 3 free resume analyses. Please log in to continue."
+
+
+def _extract_client_ip(request: Request) -> str:
+    """Resolve client IPv4/IPv6 safely behind trusted proxy headers."""
+    direct = request.client.host if request.client else ""
+    xff = request.headers.get("x-forwarded-for") or ""
+    if xff:
+        # Take the first valid IP from X-Forwarded-For only when it parses as IPv4/IPv6.
+        first_hop = xff.split(",")[0].strip()
+        try:
+            return str(ipaddress.ip_address(first_hop))
+        except ValueError:
+            pass
+    if direct:
+        try:
+            return str(ipaddress.ip_address(direct.strip()))
+        except ValueError:
+            pass
+    return "0.0.0.0"
+
+
+def _hash_ip(ip_str: str) -> str:
+    """Keyed HMAC-SHA256 hash so plain-text IPs are never stored in Redis."""
+    secret = (settings.JWT_SECRET or "skillsharp-resume-rl").encode("utf-8")
+    return hmac.new(secret, ip_str.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _extract_resume_text_in_memory(filename: str, raw: bytes) -> str:
+    """Extract plain text from PDF, DOCX, or TXT strictly in memory (never written to disk)."""
+    lower = filename.lower()
+    if lower.endswith(".txt"):
+        return raw.decode("utf-8", errors="ignore")
+    if lower.endswith(".docx"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                info = zf.getinfo("word/document.xml")
+                if info.file_size > MAX_RESUME_UPLOAD_BYTES:
+                    raise ValidationError("DOCX content exceeds the maximum allowed size.")
+                xml_bytes = zf.read(info)
+            root = ET.fromstring(xml_bytes)
+            texts = [el.text for el in root.iter() if el.text and el.tag.endswith("}t")]
+            return " ".join(texts)
+        except ValidationError:
+            raise
+        except (zipfile.BadZipFile, KeyError, ET.ParseError, OSError):
+            raise ValidationError("Invalid or corrupted DOCX resume file.")
+    if lower.endswith(".pdf"):
+        try:
+            from pypdf import PdfReader
+
+            reader = PdfReader(io.BytesIO(raw))
+            return "\n".join((page.extract_text() or "") for page in reader.pages)
+        except Exception:
+            # Fallback: extract readable ASCII strings if pypdf unavailable or malformed PDF
+            try:
+                import re as _re
+
+                decoded = raw.decode("latin-1", errors="ignore")
+                chunks = _re.findall(r"[A-Za-z0-9,.;:!?@()/\-+ ]{6,}", decoded)
+                return " ".join(chunks)
+            except Exception:
+                return ""
+    return ""
+
+
+class PublicCourseRecommendationRequest(BaseModel):
+    educationLevel: str = Field(..., min_length=1, max_length=100)
+    interestField: str = Field(..., min_length=1, max_length=100)
+    otherInterest: Optional[str] = Field(None, max_length=160)
+    skillLevel: str = Field(..., min_length=1, max_length=60)
+    goal: str = Field(..., min_length=1, max_length=100)
+    weeklyHours: Optional[str] = Field(None, max_length=60)
+    learningFormat: Optional[str] = Field(None, max_length=60)
+    duration: Optional[str] = Field(None, max_length=60)
+
+
+@router.get("/public/resume-quota")
+async def get_public_resume_quota(request: Request) -> dict[str, Any]:
+    """Return remaining anonymous resume analysis quota without exposing IP or personal data."""
+    user_id = _optional_user_uuid(request)
+    if user_id is not None:
+        return {
+            "success": True,
+            "data": {
+                "authenticated": True,
+                "limit": None,
+                "used": 0,
+                "remaining": None,
+                "requiresLogin": False,
+                "resetWindowSeconds": ANON_RESUME_WINDOW_SECONDS,
+            },
+        }
+    ip_hash = _hash_ip(_extract_client_ip(request))
+    rl_key = f"rl:resume_anon:{ip_hash}"
+    try:
+        redis = get_redis()
+        used_raw = await redis.get(rl_key)
+        used = int(used_raw or 0)
+        if used > 0 and int(await redis.ttl(rl_key)) == -1:
+            await redis.expire(rl_key, ANON_RESUME_WINDOW_SECONDS)
+    except Exception:
+        raise ServiceUnavailable("Resume analysis quota service is temporarily unavailable.")
+    remaining = max(0, ANON_RESUME_LIMIT - used)
+    return {
+        "success": True,
+        "data": {
+            "authenticated": False,
+            "limit": ANON_RESUME_LIMIT,
+            "used": used,
+            "remaining": remaining,
+            "requiresLogin": remaining == 0,
+            "resetWindowSeconds": ANON_RESUME_WINDOW_SECONDS,
+        },
+    }
+
+
+@router.post("/public/resume-analyze")
+async def public_analyze_resume(
+    request: Request,
+    file: UploadFile = File(...),
+    targetRole: str = Query("senior-python-backend", max_length=80),
+) -> dict[str, Any]:
+    """Analyze a resume strictly in memory with no persistent storage or PII logging.
+
+    Anonymous callers are limited to 3 successful analyses per 24h per keyed HMAC IP hash.
+    Failed uploads and server errors do NOT consume quota.
+    """
+    filename = (file.filename or "resume.txt").strip()
+    lower = filename.lower()
+    if not lower.endswith(ALLOWED_RESUME_EXTENSIONS):
+        raise ValidationError("Please upload a PDF, DOCX, or TXT resume file.")
+
+    raw = await file.read(MAX_RESUME_UPLOAD_BYTES + 1)
+    if not raw:
+        raise ValidationError("Uploaded resume file is empty.")
+    if len(raw) > MAX_RESUME_UPLOAD_BYTES:
+        raise ValidationError("Resume file exceeds the 5 MB limit.")
+
+    # Basic content magic check to reject disguised executables/invalid files
+    if lower.endswith(".pdf") and not raw.startswith(b"%PDF"):
+        raise ValidationError("Invalid PDF file format.")
+    if lower.endswith(".docx") and not raw.startswith(b"PK"):
+        raise ValidationError("Invalid DOCX file format.")
+
+    user_id = _optional_user_uuid(request)
+    is_anon = user_id is None
+    rl_key = f"rl:resume_anon:{_hash_ip(_extract_client_ip(request))}"
+    reserved_count: int | None = None
+    redis: Any = None
+
+    if is_anon:
+        # Execute atomic Redis Lua reservation; fail closed (HTTP 503) if Redis is unavailable.
+        try:
+            redis = get_redis()
+            lua_res = await redis.eval(
+                _LUA_RESERVE_RESUME_SLOT, 1, rl_key, ANON_RESUME_LIMIT, ANON_RESUME_WINDOW_SECONDS
+            )
+            next_val = int(lua_res[0])
+        except Exception:
+            raise ServiceUnavailable("Resume analysis is temporarily unavailable. Please try again shortly.")
+
+        if next_val == -1:
+            raise _LoginRequiredRateLimit(
+                "You have used all 3 free resume analyses. Please log in to continue.",
+                details={
+                    "used": ANON_RESUME_LIMIT,
+                    "limit": ANON_RESUME_LIMIT,
+                    "remaining": 0,
+                    "requiresLogin": True,
+                    "resetWindowSeconds": ANON_RESUME_WINDOW_SECONDS,
+                },
+            )
+        reserved_count = next_val
+
+    try:
+        resume_text = _extract_resume_text_in_memory(filename, raw)
+        if not resume_text or len(resume_text.strip()) < 20:
+            raise ValidationError("Could not extract enough readable text from the resume. Please upload a text-based PDF, DOCX, or TXT file.")
+
+        role_key = targetRole if targetRole in ROLES_DATABASE else "senior-python-backend"
+        analysis = analyze_resume_ats(resume_text=resume_text, role_key=role_key)
+        # Drop references to raw bytes and extracted text immediately
+        del resume_text
+        del raw
+    except Exception:
+        # Refund reserved slot so failed uploads / server errors never consume quota
+        if is_anon and reserved_count is not None:
+            try:
+                cur = int(await redis.decr(rl_key))
+                if cur <= 0:
+                    await redis.delete(rl_key)
+            except Exception:
+                pass
+        raise
+
+    used = reserved_count if is_anon and reserved_count is not None else 0
+    remaining = max(0, ANON_RESUME_LIMIT - used) if is_anon else None
+    return {
+        "success": True,
+        "data": {
+            "analysis": analysis,
+            "quota": {
+                "authenticated": not is_anon,
+                "limit": ANON_RESUME_LIMIT if is_anon else None,
+                "used": used,
+                "remaining": remaining,
+                "requiresLogin": False,
+                "resetWindowSeconds": ANON_RESUME_WINDOW_SECONDS,
+            },
+        },
+    }
+
+
+@router.post("/public/course-recommendations")
+async def public_course_recommendations(
+    payload: PublicCourseRecommendationRequest,
+) -> dict[str, Any]:
+    """Recommend real published platform courses from questionnaire answers without login.
+
+    Never stores questionnaire answers or personal data. Never fabricates courses.
+    """
+    field_text = (
+        (payload.otherInterest or payload.interestField)
+        if payload.interestField.lower() == "other"
+        else payload.interestField
+    ).lower().strip()
+    goal_text = payload.goal.lower().strip()
+    skill_text = payload.skillLevel.lower().strip()
+    format_text = (payload.learningFormat or "").lower().strip()
+
+    keywords: list[str] = [w for w in field_text.split() if len(w) > 2]
+    if "interview" in goal_text or "job" in goal_text:
+        keywords.extend(["interview", "career", "communication", "resume", "star"])
+    if "software" in field_text or "cloud" in field_text or "data" in field_text or "artificial" in field_text or "cyber" in field_text:
+        keywords.extend(["technical", "problem", "analytical", "presentation", "team"])
+    if "business" in field_text or "marketing" in field_text:
+        keywords.extend(["executive", "communication", "leadership", "writing", "presentation"])
+    if "improve" in goal_text or "change" in goal_text:
+        keywords.extend(["communication", "leadership", "critical", "problem"])
+
+    async with get_pg_connection() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, slug, title, description, difficulty, duration_hours, category
+            FROM courses
+            WHERE status = 'PUBLISHED' AND deleted_at IS NULL
+            ORDER BY title ASC
+            """
+        )
+
+    scored: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        hay = " ".join(
+            [
+                str(d.get("title") or ""),
+                str(d.get("description") or ""),
+                str(d.get("category") or ""),
+            ]
+        ).lower()
+        score = 0
+        reasons: list[str] = []
+
+        matched_kw = sorted({kw for kw in keywords if kw in hay})
+        if matched_kw:
+            score += min(6, len(matched_kw) * 2)
+            reasons.append(f"Aligns with your interest/goal keywords: {', '.join(matched_kw[:3])}")
+
+        diff = str(d.get("difficulty") or "").lower()
+        if skill_text and (skill_text in diff or "all" in diff or not diff):
+            score += 2
+            reasons.append(f"Matches your {payload.skillLevel} skill level")
+
+        if "interview" in goal_text and ("interview" in hay or "speaking" in hay or "communication" in hay):
+            score += 3
+            reasons.append("Directly supports interview preparation and articulation")
+
+        if format_text and format_text in hay:
+            score += 1
+            reasons.append(f"Fits your preferred {payload.learningFormat} format")
+
+        if score > 0:
+            dur_hours = d.get("duration_hours")
+            scored.append(
+                {
+                    "id": str(d["id"]),
+                    "slug": d["slug"],
+                    "title": d["title"],
+                    "description": d.get("description") or "",
+                    "difficulty": d.get("difficulty") or "All Levels",
+                    "durationHours": int(dur_hours) if dur_hours is not None else None,
+                    "source": "platform",
+                    "href": f"/courses/{d['slug']}",
+                    "matchScore": score,
+                    "reasons": reasons or ["Matches published employability curriculum"],
+                }
+            )
+
+    scored.sort(key=lambda x: (-x["matchScore"], x["title"]))
+    top = scored[:4]
+
+    return {
+        "success": True,
+        "data": {
+            "recommendations": top,
+            "storedPersonalData": False,
+            "emptyMessage": (
+                None
+                if top
+                else "No currently published platform courses closely match those answers yet. Browse all available courses to explore our full catalog."
+            ),
+        },
+    }

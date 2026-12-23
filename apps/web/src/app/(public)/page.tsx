@@ -49,6 +49,8 @@ import {
 } from '@/components/3d';
 import { HomepageTestimonials } from '@/components/feedback/HomepageTestimonials';
 import { PublicFeedbackModal } from '@/components/feedback/PublicFeedbackModal';
+import { PublicCourseRecommender } from '@/components/public/PublicCourseRecommender';
+import { PublicResumeAnalyzer } from '@/components/public/PublicResumeAnalyzer';
 import { SkillSharpBrandIntro } from '@/components/intro/SkillSharpBrandIntro';
 import { MessageSquareHeart } from 'lucide-react';
 
@@ -410,6 +412,10 @@ export default function HomePage() {
           </TiltCard3D>
         </ScrollReveal3D>
       </section>
+
+      {/* ------------------------------------------------------------------ 2.5. FREE PUBLIC TOOLS: COURSE RECOMMENDER & RESUME ANALYZER */}
+      <PublicCourseRecommender />
+      <PublicResumeAnalyzer />
 
       {/* ------------------------------------------------------------------ 3. CONTINUE LEARNING (Student Session) */}
       {isStudent && continueLearning.data && (
@@ -1044,6 +1050,12 @@ export default function HomePage() {
               </Button>
               <Button asChild variant="secondary" size="md">
                 <Link href="/about/careers">Explore Careers</Link>
+              </Button>
+              <Button asChild variant="ghost" size="md">
+                <Link href="/user-guide">Read User Guide</Link>
+              </Button>
+              <Button asChild variant="ghost" size="md">
+                <Link href="/privacy-policy">Privacy Policy</Link>
               </Button>
             </div>
           </div>

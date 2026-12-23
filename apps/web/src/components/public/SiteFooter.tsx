@@ -194,7 +194,12 @@ export function SiteFooter() {
                 </Link>
               </li>
               <li>
-                <Link href="/privacy" className="hover:text-amber-400 transition-colors">
+                <Link href="/user-guide" className="hover:text-amber-400 transition-colors">
+                  User Guide
+                </Link>
+              </li>
+              <li>
+                <Link href="/privacy-policy" className="hover:text-amber-400 transition-colors">
                   Privacy Policy
                 </Link>
               </li>
@@ -290,7 +295,7 @@ export function SiteFooter() {
               <span>Replay Intro</span>
             </button>
             <span className="text-slate-700">·</span>
-            <Link href="/privacy" className="hover:text-white transition-colors">
+            <Link href="/privacy-policy" className="hover:text-white transition-colors">
               Privacy Policy
             </Link>
             <span className="text-slate-700">·</span>
