@@ -244,8 +244,7 @@ const ADMIN: NavGroup[] = [
     label: 'Organization',
     icon: Building2,
     items: [
-      { label: 'Departments & Cohorts', href: '/admin/departments', icon: Building2 },
-      { label: 'Data Import (CSV)', href: '/admin/bulk-import', icon: Upload },
+      { label: 'Departments, Cohorts & Import', href: '/admin/departments', icon: Building2 },
     ],
   },
   {
@@ -260,18 +259,16 @@ const ADMIN: NavGroup[] = [
     label: 'Analytics',
     icon: BarChart3,
     items: [
-      { label: 'Competency Index (EEDI)', href: '/admin/eedi', icon: ShieldCheck },
+      { label: 'Competence (EEDI)', href: '/admin/eedi', icon: ShieldCheck },
       { label: 'Simulation Analytics', href: '/admin/games', icon: Gamepad2 },
-      { label: 'Reports & Exports', href: '/admin/reports', icon: BarChart3 },
+      { label: 'Reports & Export', href: '/admin/reports', icon: BarChart3 },
     ],
   },
   {
     label: 'Operations',
-    icon: Server,
+    icon: CreditCard,
     items: [
-      { label: 'Billing & Ledger', href: '/admin/payments', icon: CreditCard },
-      { label: 'System & AI Usage', href: '/admin/system', icon: Server },
-      { label: 'Audit Log', href: '/admin/audit-log', icon: ClipboardList },
+      { label: 'Billing', href: '/admin/payments', icon: CreditCard },
     ],
   },
 ];
@@ -286,19 +283,18 @@ const SUPER_ADMIN: NavGroup[] = [
     ],
   },
   {
-    label: 'Tenants',
+    label: 'Tenant',
     icon: Building2,
     items: [
-      { label: 'Academic Tenants', href: '/super-admin/colleges', icon: Building2 },
-      { label: 'Enterprise Tenants', href: '/super-admin/corporates', icon: Briefcase },
+      { label: 'Tenant Management', href: '/super-admin/colleges', icon: Building2 },
     ],
   },
   {
-    label: 'Catalog',
+    label: 'Catalog & Learning',
     icon: BookOpen,
     items: [
       { label: 'Course Catalog', href: '/super-admin/courses', icon: BookOpen },
-      { label: 'Content Moderation', href: '/super-admin/ebooks', icon: BookOpen },
+      { label: 'Content Organization', href: '/super-admin/ebooks', icon: FileText },
       { label: 'Simulation Engine', href: '/super-admin/games', icon: Gamepad2 },
     ],
   },
@@ -306,7 +302,7 @@ const SUPER_ADMIN: NavGroup[] = [
     label: 'Identity & Staff',
     icon: Users,
     items: [
-      { label: 'Users & RBAC', href: '/super-admin/users', icon: Users },
+      { label: 'User and RBAC', href: '/super-admin/users', icon: Users },
       { label: 'Staff Provisioning', href: '/super-admin/staff-management', icon: ShieldCheck },
       { label: 'Faculty Meetings', href: '/super-admin/meetings', icon: Video },
     ],
@@ -316,18 +312,17 @@ const SUPER_ADMIN: NavGroup[] = [
     icon: BarChart3,
     items: [
       { label: 'Assessment Registry', href: '/super-admin/assessments', icon: ClipboardList },
-      { label: 'EEDI Benchmarks', href: '/super-admin/eedi', icon: BarChart3 },
-      { label: 'Reviews & Testimonials', href: '/super-admin/feedback', icon: MessageSquare },
+      { label: 'EDI Benchmark', href: '/super-admin/eedi', icon: BarChart3 },
+      { label: 'Review Test Model', href: '/super-admin/feedback', icon: MessageSquare },
     ],
   },
   {
-    label: 'Finance & Ops',
+    label: 'Finance & Career',
     icon: Layers,
     items: [
-      { label: 'Revenue & GST Ledger', href: '/super-admin/payments', icon: CreditCard },
-      { label: 'Service Queue', href: '/super-admin/services', icon: Layers },
-      { label: 'Recruitment (ATS)', href: '/super-admin/careers', icon: Briefcase },
-      { label: 'Infrastructure & Telemetry', href: '/super-admin/system', icon: Server },
+      { label: 'Revenue and GST Dashboard', href: '/super-admin/payments', icon: CreditCard },
+      { label: 'Services', href: '/super-admin/services', icon: Layers },
+      { label: 'Career Building', href: '/super-admin/careers', icon: Briefcase },
     ],
   },
 ];

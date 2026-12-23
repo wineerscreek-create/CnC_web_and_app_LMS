@@ -125,28 +125,33 @@ export default function HodDashboardPage() {
                 />
               </div>
 
-              {/* Alerts Grid */}
+              {/* Alerts Section */}
               {data.alerts?.length > 0 && (
-                <div className="grid gap-3.5 sm:grid-cols-3">
-                  {data.alerts.map((alert: any) => (
-                    <Link key={alert.code} href={alert.href} className="group">
-                      <Card className="h-full border-border bg-card p-4 shadow-xs transition-colors hover:border-primary/40 hover:bg-muted/20">
-                        <CardBody className="p-0">
-                          <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                            {alert.label}
-                          </p>
-                          <p className="tnum mt-1.5 flex items-baseline justify-between text-xl font-bold font-mono text-foreground">
-                            <AnimatedCounter value={alert.count} />
-                            <ChevronRight
-                              className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground"
-                              aria-hidden
-                            />
-                          </p>
-                        </CardBody>
-                      </Card>
-                    </Link>
-                  ))}
-                </div>
+                <section aria-label="Department Alerts" className="space-y-2.5">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                    Alerts
+                  </h2>
+                  <div className="grid gap-3.5 sm:grid-cols-2">
+                    {data.alerts.map((alert: any) => (
+                      <Link key={alert.code} href={alert.href} className="group">
+                        <Card className="h-full border-border bg-card p-4 shadow-xs transition-colors hover:border-primary/40 hover:bg-muted/20">
+                          <CardBody className="p-0">
+                            <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                              {alert.label}
+                            </p>
+                            <p className="tnum mt-1.5 flex items-baseline justify-between text-xl font-bold font-mono text-foreground">
+                              <AnimatedCounter value={alert.count} />
+                              <ChevronRight
+                                className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground"
+                                aria-hidden
+                              />
+                            </p>
+                          </CardBody>
+                        </Card>
+                      </Link>
+                    ))}
+                  </div>
+                </section>
               )}
 
               {/* Charts & Enrollments */}

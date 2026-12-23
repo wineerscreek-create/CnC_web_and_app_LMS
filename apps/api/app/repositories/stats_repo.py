@@ -378,20 +378,39 @@ class StatsRepository:
             inst = await conn.fetchrow("SELECT name, code FROM institutions WHERE id = $1", inst_uuid)
             dept = await conn.fetchrow("SELECT name, code, status FROM departments WHERE id = $1 AND institution_id = $2", dept_uuid, inst_uuid)
 
-            # Department users breakdown (consolidated single query)
-            users_row = await conn.fetchrow(
+            # Department students & real faculty count (direct department + batch_trainers assignments)
+            stu_count = await conn.fetchval(
                 """
-                SELECT
-                    COUNT(CASE WHEN role = 'STUDENT' THEN 1 END) as students,
-                    COUNT(CASE WHEN role = 'TRAINER' THEN 1 END) as trainers
+                SELECT COUNT(*)
                 FROM users
-                WHERE institution_id = $1 AND department_id = $2 AND deleted_at IS NULL
+                WHERE institution_id = $1 AND department_id = $2
+                  AND role::text = 'STUDENT' AND deleted_at IS NULL
                 """,
                 inst_uuid,
                 dept_uuid,
-            )
-            stu_count = users_row["students"] if users_row else 0
-            trn_count = users_row["trainers"] if users_row else 0
+            ) or 0
+            trn_count = await conn.fetchval(
+                """
+                SELECT COUNT(DISTINCT u.id)
+                FROM users u
+                WHERE u.role::text = 'TRAINER'
+                  AND u.deleted_at IS NULL
+                  AND (
+                    (u.institution_id = $1 AND u.department_id = $2)
+                    OR EXISTS (
+                      SELECT 1
+                      FROM batch_trainers bt
+                      JOIN batches b ON b.id = bt.batch_id
+                      WHERE bt.trainer_user_id = u.id
+                        AND b.institution_id = $1
+                        AND b.department_id = $2
+                        AND b.deleted_at IS NULL
+                    )
+                  )
+                """,
+                inst_uuid,
+                dept_uuid,
+            ) or 0
 
             att_row = await conn.fetchrow("""
                 SELECT COUNT(*) as total, COUNT(CASE WHEN ar.status = 'PRESENT' THEN 1 END) as attended
@@ -403,10 +422,104 @@ class StatsRepository:
             att_attended = att_row["attended"] if att_row else 0
             att_pct = round((att_attended / att_total) * 100.0, 1) if att_total > 0 else None
 
-            avg_score = await conn.fetchval(
-                "SELECT AVG(eedi_score) FROM eedi_evaluations WHERE institution_id = $1 AND department_id = $2 AND status = 'COMPLETED'",
-                inst_uuid, dept_uuid
-            )
+            # Weekly attendance trend (real DB aggregation across last 8 weeks)
+            trend_rows = await conn.fetch("""
+                SELECT DATE_TRUNC('week', COALESCE(s.session_date::timestamptz, ar.created_at))::date AS wk,
+                       COUNT(*) AS total,
+                       COUNT(CASE WHEN ar.status = 'PRESENT' THEN 1 END) AS attended
+                FROM attendance_records ar
+                JOIN users u ON u.id = ar.participant_user_id
+                LEFT JOIN training_sessions s ON s.id = ar.session_id
+                WHERE u.institution_id = $1 AND u.department_id = $2
+                  AND COALESCE(s.session_date::timestamptz, ar.created_at) >= NOW() - INTERVAL '8 weeks'
+                GROUP BY wk
+                ORDER BY wk ASC
+            """, inst_uuid, dept_uuid)
+            attendance_trend = [
+                {
+                    "label": r["wk"].strftime("%d %b") if r["wk"] else "Wk",
+                    "percentage": round((r["attended"] / r["total"]) * 100.0, 1) if r["total"] else 0.0,
+                    "hasSession": bool(r["total"]),
+                }
+                for r in trend_rows
+            ]
+
+            # Batch/Module attendance breakdown from real attendance records
+            batch_att_rows = await conn.fetch("""
+                SELECT b.name AS label,
+                       COUNT(*) AS total,
+                       COUNT(CASE WHEN ar.status = 'PRESENT' THEN 1 END) AS attended
+                FROM attendance_records ar
+                JOIN users u ON u.id = ar.participant_user_id
+                JOIN training_sessions s ON s.id = ar.session_id
+                JOIN batches b ON b.id = s.batch_id
+                WHERE u.institution_id = $1 AND u.department_id = $2
+                  AND b.deleted_at IS NULL
+                GROUP BY b.name
+                ORDER BY b.name ASC
+            """, inst_uuid, dept_uuid)
+            module_attendance = [
+                {
+                    "key": r["label"],
+                    "percentage": round((r["attended"] / r["total"]) * 100.0, 1) if r["total"] else 0.0,
+                    "present": int(r["attended"]),
+                    "total": int(r["total"]),
+                }
+                for r in batch_att_rows
+            ]
+
+            avg_score = await conn.fetchval("""
+                SELECT AVG(ee.eedi_score)
+                FROM eedi_evaluations ee
+                JOIN users u ON u.id = ee.participant_user_id
+                WHERE u.institution_id = $1
+                  AND COALESCE(ee.department_id, u.department_id) = $2
+                  AND ee.status = 'COMPLETED'
+            """, inst_uuid, dept_uuid)
+
+            # Real module/assessment average scores from assessment_reports
+            mod_score_rows = await conn.fetch("""
+                SELECT COALESCE(NULLIF(ar.assessment_title, ''), 'Assessment') AS module_name,
+                       AVG(ar.percentage) AS avg_pct
+                FROM assessment_reports ar
+                JOIN users u ON u.id = ar.student_user_id
+                WHERE u.institution_id = $1 AND u.department_id = $2
+                  AND ar.percentage IS NOT NULL
+                GROUP BY module_name
+                ORDER BY module_name ASC
+                LIMIT 8
+            """, inst_uuid, dept_uuid)
+            module_scores = [
+                {
+                    "module": r["module_name"],
+                    "average": round(float(r["avg_pct"]), 1),
+                }
+                for r in mod_score_rows
+                if r["avg_pct"] is not None
+            ]
+
+            # Real alert counts from database (no hardcoded zeros, no certificate link)
+            defaulter_count = await conn.fetchval("""
+                SELECT COUNT(*) FROM (
+                    SELECT ar.participant_user_id,
+                           (COUNT(CASE WHEN ar.status = 'PRESENT' THEN 1 END)::float / NULLIF(COUNT(*), 0)) * 100.0 AS pct
+                    FROM attendance_records ar
+                    JOIN users u ON u.id = ar.participant_user_id
+                    WHERE u.institution_id = $1 AND u.department_id = $2 AND u.deleted_at IS NULL
+                    GROUP BY ar.participant_user_id
+                    HAVING (COUNT(CASE WHEN ar.status = 'PRESENT' THEN 1 END)::float / NULLIF(COUNT(*), 0)) * 100.0 < 75.0
+                ) d
+            """, inst_uuid, dept_uuid) or 0
+
+            low_score_count = await conn.fetchval("""
+                SELECT COUNT(DISTINCT ar.student_user_id)
+                FROM assessment_reports ar
+                JOIN users u ON u.id = ar.student_user_id
+                WHERE u.institution_id = $1 AND u.department_id = $2
+                  AND u.deleted_at IS NULL
+                  AND ar.percentage IS NOT NULL
+                  AND ar.percentage < 70.0
+            """, inst_uuid, dept_uuid) or 0
 
             recent_enroll_rows = await conn.fetch("""
                 SELECT e.id, e.current_semester, e.enrollment_status, e.access_status, e.created_at, u.name as participant_name, c.title as course_title
@@ -445,12 +558,11 @@ class StatsRepository:
                 },
                 "kpis": {
                     "participants": {
-                        "value": stu_count,
-                        "delta": "+0%",
+                        "value": int(stu_count),
                         "deltaLabel": "in this department",
                     },
                     "trainers": {
-                        "value": trn_count,
+                        "value": int(trn_count),
                         "deltaLabel": "assigned faculty",
                     },
                     "averageSessionAttendance": {
@@ -468,32 +580,21 @@ class StatsRepository:
                     {
                         "code": "attendance_defaulters",
                         "label": "Attendance Defaulters (below 75%)",
-                        "count": 0,
+                        "count": int(defaulter_count),
                         "tone": "warning",
                         "href": "/hod/attendance",
                     },
                     {
                         "code": "low_assessment_scores",
-                        "label": "Low Skill-Assessment Scores",
-                        "count": 0,
+                        "label": "Low Skill-Assessment Scores (below 70%)",
+                        "count": int(low_score_count),
                         "tone": "danger",
                         "href": "/hod/assessments",
                     },
-                    {
-                        "code": "pending_approvals",
-                        "label": "Enrollment / Certificate approvals pending",
-                        "count": 0,
-                        "tone": "info",
-                        "href": "/hod/certificates",
-                    },
                 ],
-                "attendanceTrend": [
-                    {"label": f"Wk {i + 1}", "percentage": 0, "hasSession": False}
-                    for i in range(8)
-                ],
-                "moduleAttendance": [],
-                "moduleScores": [],
-                "certificatesIssued": 0,
+                "attendanceTrend": attendance_trend,
+                "moduleAttendance": module_attendance,
+                "moduleScores": module_scores,
                 "recentEnrollments": recent_enrollments,
                 "thresholds": {
                     "attendance": 75,

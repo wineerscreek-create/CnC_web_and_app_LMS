@@ -57,6 +57,61 @@ describe('Portal Navigation Architecture (6/6/5/5/6 & Public 5)', () => {
     expect(superHrefs).not.toContain('/super-admin/profile');
   });
 
+  it('enforces restructured Super Admin navigation rules', () => {
+    const superGroups = NAVIGATION.SUPER_ADMIN;
+    const superLabels = superGroups.flatMap((g) => [g.label, ...g.items.map((i) => i.label)]);
+    const superHrefs = superGroups.flatMap((g) => g.items.map((i) => i.href));
+
+    // Academy & Enterprise consolidated into single Tenant entry
+    expect(superGroups.map((g) => g.label)).toContain('Tenant');
+    expect(superHrefs).not.toContain('/super-admin/corporates');
+
+    // Course Catalog, Content Organization, Simulation Engine stay separate
+    expect(superHrefs).toContain('/super-admin/courses');
+    expect(superHrefs).toContain('/super-admin/ebooks');
+    expect(superHrefs).toContain('/super-admin/games');
+
+    // User and RBAC & Staff Provisioning separated
+    expect(superHrefs).toContain('/super-admin/users');
+    expect(superHrefs).toContain('/super-admin/staff-management');
+
+    // Career Building includes CV (no standalone CV nav route)
+    expect(superLabels).toContain('Career Building');
+    expect(superHrefs).not.toContain('/super-admin/cv');
+
+    // Add Stack, Site, Telemetry removed
+    expect(superHrefs).not.toContain('/super-admin/system');
+    for (const label of superLabels) {
+      expect(label.toLowerCase()).not.toContain('add stack');
+      expect(label.toLowerCase()).not.toContain('telemetry');
+    }
+  });
+
+  it('enforces restructured Admin and HOD navigation rules', () => {
+    const adminHrefs = NAVIGATION.ADMIN.flatMap((g) => g.items.map((i) => i.href));
+    // Organization consolidated (no separate bulk-import link)
+    expect(adminHrefs).toContain('/admin/departments');
+    expect(adminHrefs).not.toContain('/admin/bulk-import');
+    // System & AI Usage and Audit Log removed from Admin nav
+    expect(adminHrefs).not.toContain('/admin/system');
+    expect(adminHrefs).not.toContain('/admin/audit-log');
+    // Billing, Competence, Simulation Analytics, Reports & Export kept
+    expect(adminHrefs).toContain('/admin/payments');
+    expect(adminHrefs).toContain('/admin/eedi');
+    expect(adminHrefs).toContain('/admin/games');
+    expect(adminHrefs).toContain('/admin/reports');
+    // User Management and Faculty & Permissions kept separate
+    expect(adminHrefs).toContain('/admin/users');
+    expect(adminHrefs).toContain('/admin/trainers');
+
+    // HOD has no Certificates nav entry
+    const hodHrefs = NAVIGATION.HOD.flatMap((g) => g.items.map((i) => i.href));
+    expect(hodHrefs).not.toContain('/hod/certificates');
+    expect(hodHrefs).toContain('/hod/enrollment');
+    expect(hodHrefs).toContain('/hod/attendance');
+    expect(hodHrefs).toContain('/hod/assessments');
+  });
+
   it('auto-expands the active group, marks aria-current, and toggles other groups', () => {
     mockPathname = '/student/learning';
     render(

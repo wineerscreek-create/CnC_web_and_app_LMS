@@ -153,8 +153,9 @@ export default function SuperAdminStaffManagementPage() {
     return () => clearTimeout(t);
   }, [search]);
 
-  // Queries
+  // Queries — strictly staffOnly=true so STUDENT records never appear in Staff Provisioning
   const staffQuery = useApi<UsersApiResponse>('/super-admin/users', {
+    staffOnly: true,
     role: roleFilter !== 'all' ? roleFilter : undefined,
     college_id: collegeFilter !== 'all' ? collegeFilter : undefined,
     status: statusFilter !== 'all' ? statusFilter : undefined,
@@ -164,8 +165,13 @@ export default function SuperAdminStaffManagementPage() {
     pageSize: 20,
   });
 
-  const metricsQuery = useApi<{ success: boolean; data: StaffMetrics }>('/super-admin/staff/metrics');
-  const metrics = metricsQuery.data?.data ?? {
+  // useApi already unwraps `response.data`, so metricsQuery.data IS StaffMetrics directly.
+  const metricsQuery = useApi<StaffMetrics>('/super-admin/staff/metrics', {
+    college_id: collegeFilter !== 'all' ? collegeFilter : undefined,
+    affiliation_type: affiliationFilter !== 'all' ? affiliationFilter : undefined,
+    search: debouncedSearch || undefined,
+  });
+  const metrics: StaffMetrics = metricsQuery.data ?? {
     totalStaff: 0,
     totalAdmins: 0,
     totalHods: 0,
@@ -450,7 +456,10 @@ export default function SuperAdminStaffManagementPage() {
     }
   };
 
-  const staffItems = staffQuery.data?.items ?? [];
+  const STAFF_ALLOWED_ROLES = new Set(['TRAINER', 'HOD', 'ADMIN', 'SUPER_ADMIN']);
+  const staffItems = (staffQuery.data?.items ?? []).filter((u) =>
+    STAFF_ALLOWED_ROLES.has(String(u.role || '').toUpperCase()),
+  );
   const pagination = staffQuery.data?.pagination ?? {
     page: 1,
     pageSize: 20,
@@ -483,12 +492,6 @@ export default function SuperAdminStaffManagementPage() {
           description="Provision institutional leadership, department HODs, and independent trainers with centralized RBAC and course assignment workflows."
           actions={
             <div className="flex items-center gap-3">
-              <Link href="/super-admin/users">
-                <Button variant="secondary" size="sm" className="flex items-center gap-1.5">
-                  <Users className="size-4" />
-                  All Users
-                </Button>
-              </Link>
               <Button
                 variant="primary"
                 size="sm"

@@ -21,8 +21,11 @@ import {
   Users,
 } from 'lucide-react';
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import * as React from 'react';
 import { toast } from 'sonner';
+
+import { CorporateEnterprisePanel } from '@/components/super-admin/CorporateEnterprisePanel';
 
 import { PageHeader } from '@/components/shared/page-header';
 import { Badge } from '@/components/ui/badge';
@@ -62,13 +65,21 @@ interface College {
   createdAt: string;
 }
 
-export default function SuperAdminCollegesPage() {
+function SuperAdminTenantContent() {
+  const searchParams = useSearchParams();
+  const initialSection = searchParams.get('tab') === 'enterprise' ? 'enterprise' : 'institutional';
+  const [activeSection, setActiveSection] = React.useState<'institutional' | 'enterprise'>(initialSection);
+
+  React.useEffect(() => {
+    setActiveSection(searchParams.get('tab') === 'enterprise' ? 'enterprise' : 'institutional');
+  }, [searchParams]);
+
   const query = useApi<College[]>('/super-admin/colleges', undefined, {
     select: (res) => res.data ?? res,
   });
 
   const [search, setSearch] = React.useState('');
-  const [categoryFilter, setCategoryFilter] = React.useState<'ALL' | 'COLLEGE' | 'SCHOOL' | 'COMPANY' | 'INDIVIDUAL'>('ALL');
+  const [categoryFilter, setCategoryFilter] = React.useState<'ALL' | 'COLLEGE' | 'SCHOOL' | 'INDIVIDUAL'>('ALL');
   const [createModalOpen, setCreateModalOpen] = React.useState(false);
   const [submitting, setSubmitting] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState('');
@@ -195,7 +206,14 @@ export default function SuperAdminCollegesPage() {
     }
   };
 
-  const filtered = colleges.filter((c) => {
+  const institutionalColleges = colleges.filter((c) => {
+    const instType = (c.institutionType || 'COLLEGE').toUpperCase();
+    return instType !== 'COMPANY' && instType !== 'CORPORATE';
+  });
+
+  const corporateCount = colleges.length - institutionalColleges.length;
+
+  const filtered = institutionalColleges.filter((c) => {
     const matchSearch =
       c.name.toLowerCase().includes(search.toLowerCase()) ||
       c.code.toLowerCase().includes(search.toLowerCase()) ||
@@ -206,7 +224,6 @@ export default function SuperAdminCollegesPage() {
       categoryFilter === 'ALL' ||
       (categoryFilter === 'COLLEGE' && (instType === 'COLLEGE' || instType === 'UNIVERSITY')) ||
       (categoryFilter === 'SCHOOL' && instType === 'SCHOOL') ||
-      (categoryFilter === 'COMPANY' && (instType === 'COMPANY' || instType === 'CORPORATE')) ||
       (categoryFilter === 'INDIVIDUAL' && instType === 'INDIVIDUAL');
 
     return matchSearch && matchCat;
@@ -216,42 +233,87 @@ export default function SuperAdminCollegesPage() {
     <GlobalPageBackground image="/images/backgrounds/colleges.webp" variant="dark">
       <div className="space-y-6">
       <PageHeader
-        title="Institutions & Multi-Campus Control Center"
-        description="Onboard, manage tenant environments, and configure SPOC branch assignments across Colleges, Schools, Corporates, and Individual Learners."
+        title="Tenant Management"
+        description="Unified control center for Academy / Institutional tenants (Schools, Colleges, Universities) and Corporate Enterprise clients."
         actions={
-          <div className="flex items-center gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={handleOpenSpocManager}
-              className="flex items-center gap-1.5"
-            >
-              <Users className="size-4 text-indigo-400" />
-              SPOC Branch Matrix
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => {
-                setErrorMsg('');
-                setCreateModalOpen(true);
-              }}
-              className="flex items-center gap-1.5"
-            >
-              <Plus className="size-4" />
-              Onboard Institution
-            </Button>
-          </div>
+          activeSection === 'institutional' ? (
+            <div className="flex items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={handleOpenSpocManager}
+                className="flex items-center gap-1.5"
+              >
+                <Users className="size-4 text-indigo-400" />
+                SPOC Branch Matrix
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  setErrorMsg('');
+                  setCreateModalOpen(true);
+                }}
+                className="flex items-center gap-1.5"
+              >
+                <Plus className="size-4" />
+                Onboard Institution
+              </Button>
+            </div>
+          ) : undefined
         }
       />
 
-      {/* Category Tabs */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-border pb-3">
+      {/* Primary Section Switcher: A. Academy / Institutional Tenants vs B. Corporate Enterprise */}
+      <div className="flex flex-wrap gap-2 border-b border-border pb-3" role="tablist" aria-label="Tenant sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeSection === 'institutional'}
+          onClick={() => setActiveSection('institutional')}
+          className={cn(
+            'inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition-all border',
+            activeSection === 'institutional'
+              ? 'bg-primary text-primary-foreground border-primary shadow-sm'
+              : 'bg-card text-muted-foreground border-border hover:text-foreground hover:bg-muted/50'
+          )}
+        >
+          <Building2 className="size-4" />
+          A. Academy / Institutional Tenants
+          <span className={cn('rounded-full px-1.5 py-0.5 text-[10px]', activeSection === 'institutional' ? 'bg-primary-foreground/20' : 'bg-muted')}>
+            {institutionalColleges.length}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeSection === 'enterprise'}
+          onClick={() => setActiveSection('enterprise')}
+          className={cn(
+            'inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition-all border',
+            activeSection === 'enterprise'
+              ? 'bg-primary text-primary-foreground border-primary shadow-sm'
+              : 'bg-card text-muted-foreground border-border hover:text-foreground hover:bg-muted/50'
+          )}
+        >
+          <GraduationCap className="size-4" />
+          B. Corporate Enterprise
+          <span className={cn('rounded-full px-1.5 py-0.5 text-[10px]', activeSection === 'enterprise' ? 'bg-primary-foreground/20' : 'bg-muted')}>
+            {corporateCount}
+          </span>
+        </button>
+      </div>
+
+      {activeSection === 'enterprise' ? (
+        <CorporateEnterprisePanel embedded />
+      ) : (
+        <>
+      {/* Academy / Institutional Category Tabs */}
+      <div className="flex flex-wrap items-center gap-2">
         {[
-          { key: 'ALL', label: 'All Institutions' },
+          { key: 'ALL', label: 'All Institutional Tenants' },
           { key: 'COLLEGE', label: 'Colleges & Universities' },
           { key: 'SCHOOL', label: 'Schools & Academies' },
-          { key: 'COMPANY', label: 'Corporate Partners' },
           { key: 'INDIVIDUAL', label: 'Individual Learners' },
         ].map((tab) => (
           <button
@@ -738,7 +800,17 @@ export default function SuperAdminCollegesPage() {
           </div>
         </DialogContent>
       </Dialog>
+        </>
+      )}
     </div>
   </GlobalPageBackground>
+  );
+}
+
+export default function SuperAdminCollegesPage() {
+  return (
+    <React.Suspense fallback={<div className="p-6 text-xs text-muted-foreground">Loading tenants…</div>}>
+      <SuperAdminTenantContent />
+    </React.Suspense>
   );
 }

@@ -1,9 +1,12 @@
 'use client';
 
-import { Building2, Layers, Plus, Users } from 'lucide-react';
+import { Building2, Layers, Plus, Upload, Users } from 'lucide-react';
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import * as React from 'react';
 import { toast } from 'sonner';
+
+import { BulkImportPanel } from '@/components/admin/BulkImportPanel';
 
 import { DataTable, type Column } from '@/components/shared/data-table';
 import { PageHeader } from '@/components/shared/page-header';
@@ -299,7 +302,27 @@ function CreateBatchDialog({
   );
 }
 
-export default function AdminDepartmentsPage() {
+function AdminOrganizationContent() {
+  const searchParams = useSearchParams();
+  const initialTab =
+    searchParams.get('tab') === 'import'
+      ? 'import'
+      : searchParams.get('tab') === 'cohorts' || searchParams.get('tab') === 'batches'
+      ? 'batches'
+      : 'departments';
+  const [activeTab, setActiveTab] = React.useState(initialTab);
+  const [importEntity, setImportEntity] = React.useState<string>(
+    searchParams.get('entity') || 'students',
+  );
+
+  React.useEffect(() => {
+    const t = searchParams.get('tab');
+    if (t === 'import') setActiveTab('import');
+    else if (t === 'cohorts' || t === 'batches') setActiveTab('batches');
+    const ent = searchParams.get('entity');
+    if (ent) setImportEntity(ent);
+  }, [searchParams]);
+
   const departments = useApi<any[]>('/admin/departments');
   const batchTable = useTableState('admin-batches', { pageSize: 25 });
   const batches = useApi<any>('/admin/batches', batchTable.params, {
@@ -379,10 +402,21 @@ export default function AdminDepartmentsPage() {
       className="min-h-full rounded-2xl p-4 sm:p-6"
     >
       <PageHeader
-        title="Departments &amp; Cohorts"
-        description="The institution's structure. Creating a department does not touch anyone's data until you assign people to it."
+        title="Organization"
+        description="Manage Departments, Cohorts (Batches), and CSV Data Imports in one place."
         actions={
           <>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setImportEntity('batches');
+                setActiveTab('import');
+              }}
+            >
+              <Upload className="size-3.5" aria-hidden />
+              Import Batch
+            </Button>
             <Button variant="secondary" size="sm" onClick={() => setCreatingBatch(true)}>
               <Plus className="size-3.5" aria-hidden />
               New batch
@@ -395,10 +429,11 @@ export default function AdminDepartmentsPage() {
         }
       />
 
-      <Tabs defaultValue="departments">
+      <Tabs value={activeTab} onValueChange={setActiveTab}>
         <TabsList>
           <TabsTrigger value="departments">Departments</TabsTrigger>
-          <TabsTrigger value="batches">Batches</TabsTrigger>
+          <TabsTrigger value="batches">Cohorts</TabsTrigger>
+          <TabsTrigger value="import">Import</TabsTrigger>
         </TabsList>
 
         <TabsContent value="departments">
@@ -483,6 +518,9 @@ export default function AdminDepartmentsPage() {
             />
           )}
         </TabsContent>
+        <TabsContent value="import">
+          <BulkImportPanel embedded defaultEntity={importEntity} />
+        </TabsContent>
       </Tabs>
 
       <CreateDepartmentDialog
@@ -500,5 +538,13 @@ export default function AdminDepartmentsPage() {
         departments={departments.data ?? []}
       />
     </GlobalPageBackground>
+  );
+}
+
+export default function AdminDepartmentsPage() {
+  return (
+    <React.Suspense fallback={<div className="p-6 text-xs text-muted-foreground">Loading organization…</div>}>
+      <AdminOrganizationContent />
+    </React.Suspense>
   );
 }

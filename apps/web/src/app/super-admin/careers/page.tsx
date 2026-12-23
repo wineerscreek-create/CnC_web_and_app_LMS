@@ -1,7 +1,7 @@
 'use client';
 
 import * as React from 'react';
-import { Briefcase, CalendarClock, Plus, Users, X } from 'lucide-react';
+import { Briefcase, CalendarClock, FileText, Plus, Users, X } from 'lucide-react';
 import { toast } from 'sonner';
 
 import { PageHeader } from '@/components/shared/page-header';
@@ -21,8 +21,12 @@ export default function SuperAdminCareersPage() {
   const jobsQuery = useApi<any[]>('/careers/admin/jobs');
   const appsQuery = useApi<any[]>('/careers/admin/applications');
   const analyticsQuery = useApi<any>('/careers/admin/analytics');
+  const cvReadinessQuery = useApi<{ items?: any[]; summary?: any }>('/super-admin/excel-assessments', {
+    page: 1,
+    pageSize: 25,
+  });
 
-  const [tab, setTab] = React.useState<'jobs' | 'applications'>('jobs');
+  const [tab, setTab] = React.useState<'jobs' | 'applications' | 'cv'>('jobs');
   const [title, setTitle] = React.useState('');
   const [dept, setDept] = React.useState('Engineering');
   const [loc, setLoc] = React.useState('Jaipur / Remote');
@@ -198,13 +202,16 @@ export default function SuperAdminCareersPage() {
 
   const jobs = Array.isArray(jobsQuery.data) ? jobsQuery.data : [];
   const apps = Array.isArray(appsQuery.data) ? appsQuery.data : [];
+  const cvRecords = Array.isArray(cvReadinessQuery.data?.items)
+    ? cvReadinessQuery.data!.items.filter((r) => Boolean(r.cvStatus))
+    : [];
   const analytics = analyticsQuery.data || { openJobs: 0, totalApplications: 0, byStage: {} };
 
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Careers & Recruitment Control Center"
-        description="Super Admin exclusive management of job openings, candidate screening, interviews, offers, and onboarding."
+        title="Career Building"
+        description="Manage job openings, candidate pipeline, CV submissions, and career roadmap readiness across the platform."
       />
 
       <div className="grid gap-4 sm:grid-cols-3">
@@ -224,12 +231,15 @@ export default function SuperAdminCareersPage() {
         </Card>
       </div>
 
-      <div className="flex gap-2">
+      <div className="flex flex-wrap gap-2">
         <Button size="sm" variant={tab === 'jobs' ? 'primary' : 'secondary'} onClick={() => setTab('jobs')}>
           <Briefcase className="mr-1.5 size-3.5" /> Job Openings ({jobs.length})
         </Button>
         <Button size="sm" variant={tab === 'applications' ? 'primary' : 'secondary'} onClick={() => setTab('applications')}>
           <Users className="mr-1.5 size-3.5" /> Candidate Pipeline ({apps.length})
+        </Button>
+        <Button size="sm" variant={tab === 'cv' ? 'primary' : 'secondary'} onClick={() => setTab('cv')}>
+          <FileText className="mr-1.5 size-3.5" /> CV &amp; Career Roadmap ({apps.length + cvRecords.length})
         </Button>
       </div>
 
@@ -293,6 +303,77 @@ export default function SuperAdminCareersPage() {
               </Card>
             ))}
           </div>
+        </div>
+      ) : tab === 'cv' ? (
+        <div className="space-y-5">
+          <Card className="border-border bg-card">
+            <CardHeader>
+              <CardTitle className="text-base flex items-center gap-2">
+                <FileText className="size-4 text-primary" /> Candidate CVs &amp; Resumes
+              </CardTitle>
+            </CardHeader>
+            <CardBody className="space-y-2.5">
+              {apps.length === 0 ? (
+                <p className="text-xs text-muted-foreground">No candidate CVs uploaded yet.</p>
+              ) : (
+                apps.map((a) => (
+                  <div key={a.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-3 text-xs">
+                    <div>
+                      <p className="font-semibold text-foreground">{a.candidate_name} · {a.job_title}</p>
+                      <p className="text-muted-foreground mt-0.5">{a.resume_filename || 'resume.pdf'} · Stage: {a.current_stage}</p>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void api.download(`/careers/admin/applications/${a.id}/resume`, a.resume_filename || 'resume.pdf')}
+                    >
+                      Download CV
+                    </Button>
+                  </div>
+                ))
+              )}
+            </CardBody>
+          </Card>
+
+          <Card className="border-border bg-card">
+            <CardHeader>
+              <CardTitle className="text-base">Student CV Readiness &amp; Career Roadmap (from Assessment Registry)</CardTitle>
+            </CardHeader>
+            <CardBody className="p-0 overflow-x-auto">
+              {cvRecords.length === 0 ? (
+                <p className="p-5 text-xs text-muted-foreground">
+                  No imported CV readiness records found yet. Imported Excel `cv_status` values automatically populate here from Assessment Registry.
+                </p>
+              ) : (
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-muted/50 border-b border-border text-muted-foreground uppercase text-[10px] tracking-wider font-semibold">
+                    <tr>
+                      <th className="px-4 py-2.5">Student</th>
+                      <th className="px-4 py-2.5">Roll Number</th>
+                      <th className="px-4 py-2.5">Institution</th>
+                      <th className="px-4 py-2.5">CV Status</th>
+                      <th className="px-4 py-2.5">Source Sheet</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {cvRecords.map((r) => (
+                      <tr key={r.id}>
+                        <td className="px-4 py-2.5 font-medium text-foreground">{r.studentName}</td>
+                        <td className="px-4 py-2.5 font-mono text-muted-foreground">{r.rollNumber}</td>
+                        <td className="px-4 py-2.5 text-muted-foreground">{r.institutionName || '—'}</td>
+                        <td className="px-4 py-2.5">
+                          <Badge tone={String(r.cvStatus).toLowerCase().includes('industrial') ? 'success' : 'amber'}>
+                            {r.cvStatus}
+                          </Badge>
+                        </td>
+                        <td className="px-4 py-2.5 text-muted-foreground">{r.sourceSheet || 'EXCEL_IMPORT'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </CardBody>
+          </Card>
         </div>
       ) : (
         <div className="space-y-3">

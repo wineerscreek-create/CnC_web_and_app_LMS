@@ -318,45 +318,13 @@ export default function SuperAdminUsersPage() {
     <GlobalPageBackground image="/images/backgrounds/users.webp" variant="dark">
       <div className="space-y-6">
       <PageHeader
-        title="Cross-Tenant Users & RBAC Management"
-        description="Provision privileged accounts (Admin, SPOC, Trainer), manage tenant affiliations, and monitor activation status."
+        title="User and RBAC"
+        description="Manage platform user accounts, tenant affiliations, and access states. Staff account provisioning lives in Staff Provisioning."
         actions={
           <div className="flex items-center gap-3">
             <Badge tone="indigo" dot>
               {num(pagination.total)} Registered Users
             </Badge>
-            <Link href="/super-admin/staff-management">
-              <Button variant="secondary" size="sm" className="flex items-center gap-1.5 border-indigo-200 text-indigo-700 hover:bg-indigo-50">
-                <ShieldCheck className="size-4" />
-                Staff Dashboard
-              </Button>
-            </Link>
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => {
-                setProvisionResult(null);
-                setForm({
-                  name: '',
-                  email: '',
-                  mobile: '',
-                  employeeId: '',
-                  role: 'TRAINER',
-                  affiliationType: 'INSTITUTION',
-                  collegeId: colleges[0]?.id || '',
-                  departmentId: '',
-                  designation: '',
-                  qualification: '',
-                  specialization: '',
-                  temporaryPassword: '',
-                });
-                setProvisionOpen(true);
-              }}
-              className="flex items-center gap-1.5"
-            >
-              <UserPlus className="size-4" />
-              Provision Staff Account
-            </Button>
           </div>
         }
       />

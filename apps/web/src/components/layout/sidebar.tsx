@@ -26,11 +26,14 @@ export function Sidebar({
   user,
   open,
   onClose,
+  side = 'left',
 }: {
   user: SessionUser;
   open: boolean;
   onClose: () => void;
+  side?: 'left' | 'right';
 }) {
+  const isRight = side === 'right';
   const pathname = usePathname();
   const role = user.role as Role;
   const groups = React.useMemo(() => NAVIGATION[role] ?? [], [role]);
@@ -94,10 +97,11 @@ export function Sidebar({
         role="navigation"
         aria-label="Portal navigation"
         className={cn(
-          'fixed inset-y-0 left-0 z-40 flex shrink-0 flex-col py-5 transition-all duration-300 ease-out lg:static lg:h-full lg:z-auto',
+          'fixed inset-y-0 z-40 flex shrink-0 flex-col py-5 transition-all duration-300 ease-out lg:static lg:h-full lg:z-auto',
           collapsed ? 'w-[252px] lg:w-[76px] px-2' : 'w-[252px] px-3.5',
-          open ? 'translate-x-0' : '-translate-x-full lg:translate-x-0',
-          'bg-card text-foreground border-r border-border shadow-xs',
+          isRight ? 'right-0 border-l' : 'left-0 border-r',
+          open ? 'translate-x-0' : isRight ? 'translate-x-full lg:translate-x-0' : '-translate-x-full lg:translate-x-0',
+          'bg-card text-foreground border-border shadow-xs',
         )}
       >
         {/* Brand header */}
@@ -186,7 +190,10 @@ export function Sidebar({
                     {!collapsed && <span className="truncate">{group.label}</span>}
                     {active && (
                       <span
-                        className="absolute left-0 top-1/2 -translate-y-1/2 h-5 w-1 rounded-r-full bg-primary"
+                        className={cn(
+                          'absolute top-1/2 -translate-y-1/2 h-5 w-1 bg-primary',
+                          isRight ? 'right-0 rounded-l-full' : 'left-0 rounded-r-full',
+                        )}
                         aria-hidden="true"
                       />
                     )}
@@ -218,7 +225,10 @@ export function Sidebar({
                     {GroupIcon && <GroupIcon className="size-4 shrink-0" aria-hidden />}
                     {groupActive && (
                       <span
-                        className="absolute left-0 top-1/2 -translate-y-1/2 h-5 w-1 rounded-r-full bg-primary"
+                        className={cn(
+                          'absolute top-1/2 -translate-y-1/2 h-5 w-1 bg-primary',
+                          isRight ? 'right-0 rounded-l-full' : 'left-0 rounded-r-full',
+                        )}
                         aria-hidden="true"
                       />
                     )}

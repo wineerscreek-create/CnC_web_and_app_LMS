@@ -107,24 +107,31 @@ export default function HodEnrollmentPage() {
     },
     {
       key: 'action',
-      header: '',
+      header: 'Status Control',
       align: 'right',
       render: (row) => {
+        const current = String(row.status || '').toLowerCase();
+        const isActive = current === 'active';
         const allowed: string[] = query.data?.allowedTransitions?.[row.status] ?? [];
-        return allowed.length > 0 ? (
+        const canActivate = !isActive && allowed.includes('active');
+        const canDeactivate = isActive && (allowed.includes('on_hold') || allowed.includes('dropped'));
+        const nextStatus = canActivate ? 'active' : allowed.includes('on_hold') ? 'on_hold' : 'dropped';
+
+        if (!canActivate && !canDeactivate) {
+          return <span className="text-xs text-muted-foreground">Final</span>;
+        }
+        return (
           <Button
-            variant="ghost"
+            variant={canActivate ? 'secondary' : 'ghost'}
             size="sm"
             onClick={() => {
               setMoving(row);
-              setTarget('');
+              setTarget(nextStatus);
             }}
+            className={canActivate ? 'text-emerald-600' : 'text-rose-600'}
           >
-            <ArrowRightLeft className="size-3.5" aria-hidden />
-            Change
+            {canActivate ? 'Set Active' : 'Set Inactive'}
           </Button>
-        ) : (
-          <span className="text-sm text-muted-foreground">Final</span>
         );
       },
     },

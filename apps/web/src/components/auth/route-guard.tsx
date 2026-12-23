@@ -68,15 +68,17 @@ export function PortalPage({
   children,
   searchPlaceholder,
   headerSlot,
+  sidebarSide,
 }: {
   allow: Role | Role[];
   children: React.ReactNode;
   searchPlaceholder?: string;
   headerSlot?: React.ReactNode;
+  sidebarSide?: 'left' | 'right';
 }) {
   return (
     <RouteGuard allow={allow}>
-      <PortalShell searchPlaceholder={searchPlaceholder} headerSlot={headerSlot}>
+      <PortalShell searchPlaceholder={searchPlaceholder} headerSlot={headerSlot} sidebarSide={sidebarSide}>
         {children}
       </PortalShell>
     </RouteGuard>

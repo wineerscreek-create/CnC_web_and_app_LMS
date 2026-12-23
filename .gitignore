@@ -118,6 +118,11 @@ apps/api/tests/*
 !apps/api/tests/test_game_csv_templates.py
 !apps/api/tests/test_student_games_assignments_and_rankings.py
 !apps/api/tests/test_public_homepage_tools.py
+!apps/api/tests/test_super_admin_staff_filtering.py
+!apps/api/tests/test_admin_hod_restructuring.py
+!apps/api/tests/test_excel_assessment_visibility.py
+!apps/api/tests/test_payment_rbac_isolation.py
+!apps/api/tests/test_portal_restructuring_integration.py
 !apps/api/tests/test_sync_app_role.py
 !apps/api/tests/test_institute_messaging_system.py
 !apps/api/tests/test_trainer_profile_and_password_reset.py

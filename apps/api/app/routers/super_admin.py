@@ -702,9 +702,13 @@ async def super_admin_college_revenue(college_id: str, ctx: ScopeContext = Super
 
 
 # --------------------------------------------------------------------------- Users & Roles
+STAFF_ROLES: tuple[str, ...] = ("TRAINER", "HOD", "ADMIN", "SUPER_ADMIN")
+
+
 @router.get("/users")
 async def super_admin_list_users(
     role: str | None = Query(None),
+    staffOnly: bool = Query(False),
     college_id: str | None = Query(None),
     search: str | None = Query(None),
     status: str | None = Query(None),
@@ -722,8 +726,26 @@ async def super_admin_list_users(
             conds = ["u.deleted_at IS NULL"]
             params: list[Any] = []
 
+            if staffOnly:
+                conds.append("u.role::text IN ('TRAINER', 'HOD', 'ADMIN', 'SUPER_ADMIN')")
+
             if role and role.upper() != "ALL":
-                params.append(role.upper())
+                role_upper = role.upper()
+                if staffOnly and role_upper not in STAFF_ROLES:
+                    return {
+                        "success": True,
+                        "items": [],
+                        "total": 0,
+                        "pagination": {
+                            "page": page,
+                            "pageSize": pageSize,
+                            "total": 0,
+                            "totalPages": 1,
+                            "hasNext": False,
+                            "hasPrev": False,
+                        },
+                    }
+                params.append(role_upper)
                 conds.append(f"u.role::text = ${len(params)}")
 
             if college_id and college_id.lower() != "all":
@@ -844,7 +866,23 @@ async def super_admin_list_users(
 
     db = get_db()
     query: dict[str, Any] = {"deletedAt": None}
-    if role and role != "all":
+    if staffOnly:
+        if role and role != "all" and role.upper() not in STAFF_ROLES:
+            return {
+                "success": True,
+                "items": [],
+                "total": 0,
+                "pagination": {
+                    "page": page,
+                    "pageSize": pageSize,
+                    "total": 0,
+                    "totalPages": 1,
+                    "hasNext": False,
+                    "hasPrev": False,
+                },
+            }
+        query["role"] = role.upper() if (role and role != "all") else {"$in": list(STAFF_ROLES)}
+    elif role and role != "all":
         query["role"] = role
     if college_id and college_id != "all":
         query["collegeId"] = ObjectId(college_id)
@@ -1544,35 +1582,78 @@ async def super_admin_user_access_history(
 
 # --------------------------------------------------------------------------- Staff Management & Course Invitations
 @router.get("/staff/metrics")
-async def super_admin_staff_metrics(ctx: ScopeContext = SuperAdminCtx) -> dict[str, Any]:
+async def super_admin_staff_metrics(
+    college_id: str | None = Query(None),
+    affiliation_type: str | None = Query(None),
+    search: str | None = Query(None),
+    ctx: ScopeContext = SuperAdminCtx,
+) -> dict[str, Any]:
     if settings.USE_POSTGRES:
         async with get_pg_connection() as conn:
-            row = await conn.fetchrow("""
-                SELECT 
-                    COUNT(*) FILTER (WHERE role IN ('ADMIN', 'HOD', 'TRAINER', 'SUPER_ADMIN') AND deleted_at IS NULL) as total_staff,
-                    COUNT(*) FILTER (WHERE role = 'ADMIN' AND deleted_at IS NULL) as total_admins,
-                    COUNT(*) FILTER (WHERE role = 'HOD' AND deleted_at IS NULL) as total_hods,
-                    COUNT(*) FILTER (WHERE role = 'TRAINER' AND deleted_at IS NULL) as total_trainers,
-                    COUNT(*) FILTER (WHERE status = 'ACTIVE' AND role IN ('ADMIN', 'HOD', 'TRAINER', 'SUPER_ADMIN') AND deleted_at IS NULL) as active_staff,
-                    COUNT(*) FILTER (WHERE must_change_password = TRUE AND role IN ('ADMIN', 'HOD', 'TRAINER', 'SUPER_ADMIN') AND deleted_at IS NULL) as pending_first_login,
-                    COUNT(*) FILTER (WHERE status = 'SUSPENDED' AND role IN ('ADMIN', 'HOD', 'TRAINER', 'SUPER_ADMIN') AND deleted_at IS NULL) as suspended_staff
-                FROM users
-            """)
-            invitations_count = await conn.fetchval("""
-                SELECT COUNT(*) FROM course_invitations WHERE status = 'PENDING'
-            """) or 0
+            conds = [
+                "u.deleted_at IS NULL",
+                "u.role::text IN ('ADMIN', 'HOD', 'TRAINER', 'SUPER_ADMIN')",
+            ]
+            params: list[Any] = []
+            inv_conds = ["ci.status::text = 'PENDING'"]
+            inv_params: list[Any] = []
+
+            if college_id and college_id.lower() != "all":
+                try:
+                    c_uuid = UUID(str(college_id))
+                    params.append(c_uuid)
+                    conds.append(f"u.institution_id = ${len(params)}")
+                    inv_params.append(c_uuid)
+                    inv_conds.append(f"ci.institution_id = ${len(inv_params)}")
+                except ValueError:
+                    pass
+
+            if affiliation_type and affiliation_type.upper() != "ALL":
+                params.append(affiliation_type.upper())
+                conds.append(f"COALESCE(u.affiliation_type, 'INSTITUTION') = ${len(params)}")
+
+            if search and search.strip():
+                s = f"%{search.strip()}%"
+                params.append(s)
+                conds.append(
+                    f"(u.name ILIKE ${len(params)} OR u.email ILIKE ${len(params)} "
+                    f"OR COALESCE(u.phone, '') ILIKE ${len(params)} "
+                    f"OR COALESCE(u.employee_id, '') ILIKE ${len(params)})"
+                )
+
+            where_sql = " AND ".join(conds)
+            row = await conn.fetchrow(
+                f"""
+                SELECT
+                    COUNT(*) AS total_staff,
+                    COUNT(*) FILTER (WHERE u.role::text = 'ADMIN') AS total_admins,
+                    COUNT(*) FILTER (WHERE u.role::text = 'HOD') AS total_hods,
+                    COUNT(*) FILTER (WHERE u.role::text = 'TRAINER') AS total_trainers,
+                    COUNT(*) FILTER (WHERE u.status::text = 'ACTIVE') AS active_staff,
+                    COUNT(*) FILTER (WHERE u.must_change_password = TRUE) AS pending_first_login,
+                    COUNT(*) FILTER (WHERE u.status::text = 'SUSPENDED') AS suspended_staff
+                FROM users u
+                WHERE {where_sql}
+                """,
+                *params,
+            )
+            inv_where_sql = " AND ".join(inv_conds)
+            invitations_count = await conn.fetchval(
+                f"SELECT COUNT(*) FROM course_invitations ci WHERE {inv_where_sql}",
+                *inv_params,
+            ) or 0
             return {
                 "success": True,
                 "data": {
-                    "totalStaff": row["total_staff"] or 0,
-                    "totalAdmins": row["total_admins"] or 0,
-                    "totalHods": row["total_hods"] or 0,
-                    "totalTrainers": row["total_trainers"] or 0,
-                    "activeStaff": row["active_staff"] or 0,
-                    "pendingFirstLogin": row["pending_first_login"] or 0,
-                    "pendingInvitations": invitations_count,
-                    "suspendedStaff": row["suspended_staff"] or 0,
-                }
+                    "totalStaff": int(row["total_staff"] or 0),
+                    "totalAdmins": int(row["total_admins"] or 0),
+                    "totalHods": int(row["total_hods"] or 0),
+                    "totalTrainers": int(row["total_trainers"] or 0),
+                    "activeStaff": int(row["active_staff"] or 0),
+                    "pendingFirstLogin": int(row["pending_first_login"] or 0),
+                    "pendingInvitations": int(invitations_count),
+                    "suspendedStaff": int(row["suspended_staff"] or 0),
+                },
             }
     return {
         "success": True,

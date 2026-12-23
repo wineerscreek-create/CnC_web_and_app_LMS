@@ -23,10 +23,12 @@ export function PortalShell({
   children,
   searchPlaceholder = 'Search courses, skills, resources…',
   headerSlot,
+  sidebarSide = 'left',
 }: {
   children: React.ReactNode;
   searchPlaceholder?: string;
   headerSlot?: React.ReactNode;
+  sidebarSide?: 'left' | 'right';
 }) {
   const dispatch = useAppDispatch();
   const user = useAppSelector((state) => state.auth.user);
@@ -40,7 +42,9 @@ export function PortalShell({
         Skip to main content
       </a>
       <div className="flex h-screen max-h-screen w-full overflow-hidden bg-background">
-        <Sidebar user={user} open={sidebarOpen} onClose={() => dispatch(toggleSidebar(false))} />
+        {sidebarSide === 'left' && (
+          <Sidebar user={user} open={sidebarOpen} onClose={() => dispatch(toggleSidebar(false))} side="left" />
+        )}
 
         <div className="flex min-w-0 flex-1 flex-col h-full overflow-hidden">
           <header className="shrink-0 z-20 flex h-14 items-center gap-3 border-b border-border bg-card/95 px-4 backdrop-blur-md sm:px-6">
@@ -116,6 +120,9 @@ export function PortalShell({
             </div>
           </main>
         </div>
+        {sidebarSide === 'right' && (
+          <Sidebar user={user} open={sidebarOpen} onClose={() => dispatch(toggleSidebar(false))} side="right" />
+        )}
         <GlobalAssistant user={user} />
       </div>
     </TooltipProvider>

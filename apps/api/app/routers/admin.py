@@ -1870,7 +1870,7 @@ async def trainers(
         dept_uuid = _safe_uuid(departmentId) if departmentId else None
 
         async with get_pg_connection() as conn:
-            conditions = ["(u.institution_id = $1 OR tp.institution_id = $1)", "(u.role = 'TRAINER' OR tp.id IS NOT NULL)", "u.deleted_at IS NULL"]
+            conditions = ["(u.institution_id = $1 OR tp.institution_id = $1)", "u.role::text = 'TRAINER'", "u.deleted_at IS NULL"]
             params: list[Any] = [inst_uuid]
 
             if dept_uuid:

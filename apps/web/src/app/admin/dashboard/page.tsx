@@ -2,28 +2,22 @@
 
 import {
   Activity,
-  AlertTriangle,
   Building2,
   Clock,
   GraduationCap,
   Layers,
   Radio,
-  Server,
   Users,
 } from 'lucide-react';
-import Link from 'next/link';
 
 import { BarCompare, ChartCard, LineTrend } from '@/components/charts';
 import { HeroBanner } from '@/components/dashboard/HeroBanner';
-import { PageHeader } from '@/components/shared/page-header';
 import { StatCard } from '@/components/shared/stat-card';
 import { AsyncSection } from '@/components/shared/state';
 import { StatusBadge } from '@/components/shared/status-badge';
-import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
 import { Card, CardBody, CardHeader, CardSubtitle, CardTitle } from '@/components/ui/card';
 import { useApi } from '@/hooks/useApi';
-import { formatTime, num, pct, titleCase } from '@/lib/format';
+import { formatTime, num } from '@/lib/format';
 
 export default function AdminDashboardPage() {
   const query = useApi<any>('/admin/dashboard');
@@ -201,74 +195,22 @@ export default function AdminDashboardPage() {
                   </CardBody>
                 </Card>
 
-                <div className="space-y-5">
-                  {/* Enrollment Mix */}
-                  <Card className="border-border bg-card shadow-xs">
-                    <CardHeader className="pb-2.5 border-b border-border">
-                      <CardTitle className="text-sm font-semibold font-heading text-foreground">Enrollment Status Breakdown</CardTitle>
-                      <CardSubtitle className="text-xs text-muted-foreground">Student status tally across the college</CardSubtitle>
-                    </CardHeader>
-                    <CardBody className="pt-3">
-                      <ul className="space-y-2">
-                        {Object.entries(data.enrollments).map(([status, count]) => (
-                          <li key={status} className="flex items-center justify-between p-2 rounded-lg bg-muted/30 border border-border">
-                            <StatusBadge status={status} />
-                            <span className="tnum text-xs font-semibold font-mono text-foreground">{num(count as number)}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    </CardBody>
-                  </Card>
-
-                  {/* AI & Infrastructure Usage */}
-                  <Card className="border-border bg-card shadow-sm">
-                    <CardHeader className="pb-3 border-b border-border flex flex-row items-center justify-between">
-                      <div>
-                        <CardTitle className="text-base font-bold font-heading text-heading">AI &amp; System Health</CardTitle>
-                        <CardSubtitle className="text-xs text-muted-foreground">24-hour diagnostic metrics</CardSubtitle>
-                      </div>
-                      <Server className="size-4 text-accent" aria-hidden />
-                    </CardHeader>
-                    <CardBody className="pt-4">
-                      <dl className="grid grid-cols-3 gap-2 text-center">
-                        {[
-                          ['AI calls', num(data.systemAndAiUsage.aiCalls24h)],
-                          ['Latency', `${num(data.systemAndAiUsage.averageLatencyMs)}ms`],
-                          ['Failures', num(data.systemAndAiUsage.failures24h)],
-                        ].map(([label, value]) => (
-                          <div key={label} className="rounded-xl bg-muted border border-border p-2">
-                            <dd className="tnum text-sm font-bold font-mono text-foreground">{value}</dd>
-                            <dt className="text-[10px] uppercase font-semibold text-muted-foreground mt-0.5">{label}</dt>
-                          </div>
-                        ))}
-                      </dl>
-
-                      <ul className="mt-4 space-y-2">
-                        {Object.entries(data.systemAndAiUsage.providers ?? {}).map(
-                          ([key, provider]: [string, any]) => (
-                            <li key={key} className="flex items-center justify-between text-xs p-2 rounded-xl bg-muted/60 border border-border">
-                              <span className="font-semibold text-foreground">{titleCase(key)}</span>
-                              <Badge tone={provider.usingDevelopmentFallback ? 'neutral' : 'mustard'} className="text-[10px] py-0 px-1.5">
-                                {provider.active}
-                              </Badge>
-                            </li>
-                          ),
-                        )}
-                      </ul>
-
-                      {data.systemAndAiUsage.queue?.dead > 0 && (
-                        <p className="mt-3 flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                          <AlertTriangle className="size-3.5 text-accent" aria-hidden />
-                          {num(data.systemAndAiUsage.queue.dead)} dead-lettered job(s) in queue
-                        </p>
-                      )}
-
-                      <Button asChild variant="secondary" size="sm" className="mt-4 w-full text-xs">
-                        <Link href="/admin/system">Inspect Infrastructure Telemetry</Link>
-                      </Button>
-                    </CardBody>
-                  </Card>
-                </div>
+                <Card className="border-border bg-card shadow-xs">
+                  <CardHeader className="pb-2.5 border-b border-border">
+                    <CardTitle className="text-sm font-semibold font-heading text-foreground">Enrollment Status Breakdown</CardTitle>
+                    <CardSubtitle className="text-xs text-muted-foreground">Student status tally across the college</CardSubtitle>
+                  </CardHeader>
+                  <CardBody className="pt-3">
+                    <ul className="space-y-2">
+                      {Object.entries(data.enrollments).map(([status, count]) => (
+                        <li key={status} className="flex items-center justify-between p-2 rounded-lg bg-muted/30 border border-border">
+                          <StatusBadge status={status} />
+                          <span className="tnum text-xs font-semibold font-mono text-foreground">{num(count as number)}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </CardBody>
+                </Card>
               </div>
             </div>
           );

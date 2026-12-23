@@ -152,7 +152,7 @@ export default function SuperAdminDashboardPage() {
               />
             </div>
 
-            {/* Operations Hub: Bento Navigation Cards */}
+            {/* Operations Hub: Quick Access Cards */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
               <Link href="/super-admin/colleges" className="group rounded-xl border border-border bg-card p-4 shadow-xs transition-colors hover:border-primary/40 hover:bg-muted/20">
                 <div className="flex items-center justify-between">
@@ -161,8 +161,8 @@ export default function SuperAdminDashboardPage() {
                   </span>
                   <ArrowRight className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
                 </div>
-                <h3 className="font-semibold text-sm font-heading text-foreground mt-3">Colleges &amp; Campuses</h3>
-                <p className="text-xs text-muted-foreground mt-0.5">Tenant quotas, admin provisioning &amp; campus records.</p>
+                <h3 className="font-semibold text-sm font-heading text-foreground mt-3">Tenant Management</h3>
+                <p className="text-xs text-muted-foreground mt-0.5">Institutional and corporate enterprise tenants.</p>
               </Link>
 
               <Link href="/super-admin/users" className="group rounded-xl border border-border bg-card p-4 shadow-xs transition-colors hover:border-primary/40 hover:bg-muted/20">
@@ -172,8 +172,8 @@ export default function SuperAdminDashboardPage() {
                   </span>
                   <ArrowRight className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
                 </div>
-                <h3 className="font-semibold text-sm font-heading text-foreground mt-3">Users &amp; Roles</h3>
-                <p className="text-xs text-muted-foreground mt-0.5">Provision institutional staff with granular access scopes.</p>
+                <h3 className="font-semibold text-sm font-heading text-foreground mt-3">User and RBAC</h3>
+                <p className="text-xs text-muted-foreground mt-0.5">Manage user accounts and access states.</p>
               </Link>
 
               <Link href="/super-admin/courses" className="group rounded-xl border border-border bg-card p-4 shadow-xs transition-colors hover:border-primary/40 hover:bg-muted/20">
@@ -183,7 +183,7 @@ export default function SuperAdminDashboardPage() {
                   </span>
                   <ArrowRight className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
                 </div>
-                <h3 className="font-semibold text-sm font-heading text-foreground mt-3">Course Launch</h3>
+                <h3 className="font-semibold text-sm font-heading text-foreground mt-3">Course Catalog</h3>
                 <p className="text-xs text-muted-foreground mt-0.5">Curriculum management &amp; multi-mode delivery setups.</p>
               </Link>
 
@@ -194,123 +194,52 @@ export default function SuperAdminDashboardPage() {
                   </span>
                   <ArrowRight className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
                 </div>
-                <h3 className="font-semibold text-sm font-heading text-foreground mt-3">Games &amp; Scenarios</h3>
+                <h3 className="font-semibold text-sm font-heading text-foreground mt-3">Simulation Engine</h3>
                 <p className="text-xs text-muted-foreground mt-0.5">Deploy interactive simulations &amp; EEDI mechanics.</p>
               </Link>
             </div>
 
-            {/* Financial Activity & System Security Telemetry */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              {/* Payment Settlement Stream */}
-              <Card className="border-border bg-card shadow-xs">
-                <CardHeader className="pb-2.5 border-b border-border flex flex-row items-center justify-between">
-                  <div>
-                    <CardTitle className="text-sm font-semibold font-heading text-foreground">Recent Payment Activity</CardTitle>
-                    <CardSubtitle className="text-xs text-muted-foreground">Live transaction stream across delivery modes</CardSubtitle>
-                  </div>
-                  <Button asChild size="sm" variant="ghost" className="text-xs h-7">
-                    <Link href="/super-admin/payments" className="flex items-center gap-1">
-                      View All
-                      <ArrowRight className="size-3" />
-                    </Link>
-                  </Button>
-                </CardHeader>
-                <CardBody className="pt-2">
-                  {data.recentPayments && data.recentPayments.length > 0 ? (
-                    <div className="divide-y divide-border text-xs">
-                      {data.recentPayments.map((p) => (
-                        <div key={p.id} className="flex items-center justify-between py-2.5 px-1 hover:bg-muted/40 rounded-lg transition-colors">
-                          <div>
-                            <p className="font-medium text-xs text-foreground">
-                              {p.studentName || 'Participant'}
-                            </p>
-                            <p className="text-muted-foreground text-[11px] mt-0.5">
-                              {p.courseTitle || 'Course'} · <span className="font-medium text-foreground">{p.courseMode || 'ONLINE'}</span>
-                            </p>
-                          </div>
-                          <div className="text-right space-y-0.5">
-                            <p className="font-semibold font-mono text-xs text-foreground">₹{num(p.amount)}</p>
-                            <Badge tone={p.status === 'completed' || p.status === 'verified' ? 'success' : 'neutral'} className="text-[10px] py-0 px-1.5 font-medium">
-                              {p.status}
-                            </Badge>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="py-6 text-center text-xs text-muted-foreground">
-                      No recent payment activity recorded.
-                    </div>
-                  )}
-                </CardBody>
-              </Card>
-
-              {/* Platform Operational Telemetry */}
-              <Card className="border-border bg-card shadow-xs">
-                <CardHeader className="pb-2.5 border-b border-border flex flex-row items-center justify-between">
-                  <div>
-                    <CardTitle className="text-sm font-semibold font-heading text-foreground">Platform Operational Health</CardTitle>
-                    <CardSubtitle className="text-xs text-muted-foreground">Core database status, tenant boundaries &amp; queue</CardSubtitle>
-                  </div>
-                  <Badge tone="success" className="font-medium text-[11px] py-0.5 px-2">
-                    100% Operational
-                  </Badge>
-                </CardHeader>
-                <CardBody className="pt-3 space-y-2.5">
-                  <div className="flex items-center justify-between p-2.5 rounded-lg bg-muted/30 border border-border text-xs">
-                    <div>
-                      <p className="font-medium text-xs text-foreground">Database Primary Connection</p>
-                      <p className="text-[11px] text-muted-foreground mt-0.5">Connection pool active · Latency &lt; 2ms</p>
-                    </div>
-                    <Badge tone="success" className="text-[10px] font-medium">Online</Badge>
-                  </div>
-                  <div className="flex items-center justify-between p-2.5 rounded-lg bg-muted/30 border border-border text-xs">
-                    <div>
-                      <p className="font-medium text-xs text-foreground">Tenant Isolation Guard</p>
-                      <p className="text-[11px] text-muted-foreground mt-0.5">Strict collegeId and batchId scope verification</p>
-                    </div>
-                    <Badge tone="neutral" className="text-[10px] font-medium bg-primary/10 text-primary border-primary/20">Enforced</Badge>
-                  </div>
-                  <div className="flex items-center justify-between p-2.5 rounded-lg bg-muted/30 border border-border text-xs">
-                    <div>
-                      <p className="font-medium text-xs text-foreground">EEDI Scoring &amp; Game Mechanics</p>
-                      <p className="text-[11px] text-muted-foreground mt-0.5">34 Interactive simulation mechanics operational</p>
-                    </div>
-                    <Badge tone="success" className="text-[10px] font-medium">Active</Badge>
-                  </div>
-                </CardBody>
-              </Card>
-            </div>
-
-            {/* Tenant Security & Isolation Matrix */}
+            {/* Financial Activity */}
             <Card className="border-border bg-card shadow-xs">
               <CardHeader className="pb-2.5 border-b border-border flex flex-row items-center justify-between">
                 <div>
-                  <CardTitle className="text-sm font-semibold font-heading text-foreground">Multi-Tenant Security Architecture</CardTitle>
-                  <CardSubtitle className="text-xs text-muted-foreground">
-                    Server-side tenant isolation guarantees and role segregation parameters.
-                  </CardSubtitle>
+                  <CardTitle className="text-sm font-semibold font-heading text-foreground">Recent Payment Activity</CardTitle>
+                  <CardSubtitle className="text-xs text-muted-foreground">Live transaction stream across delivery modes</CardSubtitle>
                 </div>
-                <Badge tone="neutral" className="font-medium text-[11px] bg-primary/10 text-primary border-primary/20">Enforced</Badge>
+                <Button asChild size="sm" variant="ghost" className="text-xs h-7">
+                  <Link href="/super-admin/payments" className="flex items-center gap-1">
+                    View All
+                    <ArrowRight className="size-3" />
+                  </Link>
+                </Button>
               </CardHeader>
-              <CardBody className="pt-3">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                  <div className="p-3 rounded-lg bg-muted/30 border border-border space-y-1">
-                    <p className="font-medium text-xs text-foreground">Campus Scoping</p>
-                    <p className="text-muted-foreground text-[11px]">Database isolation with server-side collegeId predicates</p>
-                    <span className="text-[10px] font-medium text-primary uppercase tracking-wide block mt-1.5">Campus Segregated</span>
+              <CardBody className="pt-2">
+                {data.recentPayments && data.recentPayments.length > 0 ? (
+                  <div className="divide-y divide-border text-xs">
+                    {data.recentPayments.map((p) => (
+                      <div key={p.id} className="flex items-center justify-between py-2.5 px-1 hover:bg-muted/40 rounded-lg transition-colors">
+                        <div>
+                          <p className="font-medium text-xs text-foreground">
+                            {p.studentName || 'Participant'}
+                          </p>
+                          <p className="text-muted-foreground text-[11px] mt-0.5">
+                            {p.courseTitle || 'Course'} · <span className="font-medium text-foreground">{p.courseMode || 'ONLINE'}</span>
+                          </p>
+                        </div>
+                        <div className="text-right space-y-0.5">
+                          <p className="font-semibold font-mono text-xs text-foreground">₹{num(p.amount)}</p>
+                          <Badge tone={p.status === 'completed' || p.status === 'verified' ? 'success' : 'neutral'} className="text-[10px] py-0 px-1.5 font-medium">
+                            {p.status}
+                          </Badge>
+                        </div>
+                      </div>
+                    ))}
                   </div>
-                  <div className="p-3 rounded-lg bg-muted/30 border border-border space-y-1">
-                    <p className="font-medium text-xs text-foreground">Dual Course Modes</p>
-                    <p className="text-muted-foreground text-[11px]">Online direct vs offline campus cohort boundary protection</p>
-                    <span className="text-[10px] font-medium text-primary uppercase tracking-wide block mt-1.5">Operational Boundary Active</span>
+                ) : (
+                  <div className="py-6 text-center text-xs text-muted-foreground">
+                    No recent payment activity recorded.
                   </div>
-                  <div className="p-3 rounded-lg bg-muted/30 border border-border space-y-1">
-                    <p className="font-medium text-xs text-foreground">Staff Account Provisioning</p>
-                    <p className="text-muted-foreground text-[11px]">Super Admin managed accounts with single-use invite tokens</p>
-                    <span className="text-[10px] font-medium text-primary uppercase tracking-wide block mt-1.5">Zero Public Staff Signup</span>
-                  </div>
-                </div>
+                )}
               </CardBody>
             </Card>
           </div>
