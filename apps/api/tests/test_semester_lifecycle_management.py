@@ -155,12 +155,12 @@ async def test_semester_schedule_priority_upgrade_fee_and_audit_flow():
         assert blocked.json()["data"]["upgraded"] is False
         assert blocked.json()["data"]["status"] == "PAYMENT_REQUIRED"
 
-    # Insert verified Semester 8 payment and verify idempotent upgrade 7 -> 8
+    # Insert verified Semester 8 payment with unique transaction_ref and verified_at (satisfies chk_payment_verification_audit)
     async with get_pg_connection() as conn:
         await conn.execute(
-            "INSERT INTO payments (participant_user_id, course_id, institution_id, enrollment_id, semester, amount, currency, status) "
-            "VALUES ($1, $2, $3, $4, 8, 5000.00, 'INR', 'VERIFIED')",
-            stu_id, course_id, inst_a, enr_id,
+            "INSERT INTO payments (participant_user_id, course_id, institution_id, enrollment_id, semester, amount, currency, transaction_ref, status, verified_by, verified_at) "
+            "VALUES ($1, $2, $3, $4, 8, 5000.00, 'INR', $5, 'VERIFIED', $6, NOW())",
+            stu_id, course_id, inst_a, enr_id, f"TEST-SL-{sfx}-{uuid.uuid4().hex[:8]}", sup_id,
         )
 
     async with await _api_client(tok_stu) as c_stu:
