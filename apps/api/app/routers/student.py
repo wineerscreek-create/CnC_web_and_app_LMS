@@ -1548,6 +1548,14 @@ async def submit_game_attempt(
         async with get_pg_connection() as conn:
             if not g_uuid:
                 raise NotFound("Game not found")
+            if p_uuid:
+                from app.services.semester_lifecycle_service import assert_semester_content_access
+                await assert_semester_content_access(
+                    conn,
+                    user_id=p_uuid,
+                    course_id=None,
+                    action="submit a game or simulation attempt",
+                )
             qset = await GameRepository.get_active_question_set(g_uuid)
             qset_id = qset["id"] if qset else await conn.fetchval(
                 "SELECT id FROM game_question_sets WHERE game_id = $1 ORDER BY is_active DESC, version DESC LIMIT 1",
@@ -3640,6 +3648,17 @@ async def assessment_detail(quiz_id: str, ctx: ScopeContext = StudentCtx) -> dic
 async def start_assessment_attempt(quiz_id: str, ctx: ScopeContext = StudentCtx) -> dict[str, Any]:
     """Starts or resumes a proctored assessment attempt with server-authoritative timestamps."""
     if settings.USE_POSTGRES:
+        from app.db.postgres import get_pg_connection
+        from app.services.semester_lifecycle_service import assert_semester_content_access
+        q_uuid = _safe_uuid(quiz_id)
+        async with get_pg_connection() as conn:
+            course_id = await conn.fetchval("SELECT course_id FROM quizzes WHERE id = $1", q_uuid) if q_uuid else None
+            await assert_semester_content_access(
+                conn,
+                user_id=uuid.UUID(str(ctx.user_id)),
+                course_id=course_id,
+                action="start a new assessment attempt",
+            )
         res = await QuizRepository.start_or_resume_quiz_attempt(quiz_id, uuid.UUID(str(ctx.user_id)))
         return {"success": True, "data": res}
     return {"success": True, "data": {"status": "in_progress"}}
@@ -3706,6 +3725,17 @@ async def submit_assessment(
     quiz_id: str, payload: QuizAttemptRequest, ctx: ScopeContext = StudentCtx
 ) -> dict[str, Any]:
     if settings.USE_POSTGRES:
+        from app.db.postgres import get_pg_connection
+        from app.services.semester_lifecycle_service import assert_semester_content_access
+        q_uuid = _safe_uuid(quiz_id)
+        async with get_pg_connection() as conn:
+            course_id = await conn.fetchval("SELECT course_id FROM quizzes WHERE id = $1", q_uuid) if q_uuid else None
+            await assert_semester_content_access(
+                conn,
+                user_id=uuid.UUID(str(ctx.user_id)),
+                course_id=course_id,
+                action="submit an assessment attempt",
+            )
         answers_map: dict[str, Any] = {}
         if isinstance(payload.answers, dict):
             answers_map = {str(k): v for k, v in payload.answers.items()}
@@ -4810,6 +4840,18 @@ async def submit_assignment(
 
         if not file_bytes and not note.strip():
             raise ValidationError("Attach a file or add a note before submitting")
+
+        from app.db.postgres import get_pg_connection
+        from app.services.semester_lifecycle_service import assert_semester_content_access
+        a_uuid = _safe_uuid(assignment_id)
+        async with get_pg_connection() as conn:
+            course_id = await conn.fetchval("SELECT course_id FROM assignments WHERE id = $1", a_uuid) if a_uuid else None
+            await assert_semester_content_access(
+                conn,
+                user_id=uuid.UUID(str(ctx.user_id)),
+                course_id=course_id,
+                action="submit an assignment",
+            )
 
         res = await AssignmentRepository.submit_assignment(
             ctx, assignment_id, note.strip(), file_bytes, filename, content_type

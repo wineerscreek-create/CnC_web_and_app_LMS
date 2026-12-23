@@ -229,6 +229,16 @@ async def authorize_course_content_access(
                         )
                         raise SemesterPaymentRequired("Payment required for current semester")
 
+                # Server-side semester deadline enforcement for active learning content
+                from app.services.semester_lifecycle_service import assert_semester_content_access
+                await assert_semester_content_access(
+                    conn,
+                    user_id=uid,
+                    course_id=cid,
+                    enrollment_id=enr["id"],
+                    action=f"access {resource_type}",
+                )
+
                 return {
                     "authorized": True,
                     "accessType": "paid" if pay_status == "VERIFIED" else "manual_override",

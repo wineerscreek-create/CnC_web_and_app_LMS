@@ -226,10 +226,11 @@ def create_app() -> FastAPI:
     from app.routers.trainer_profile import public_trainers_router, TRAINER_STATIC_DIR
     app.include_router(public_trainers_router, prefix=prefix, tags=["public-trainers"])
 
-    from app.routers import feedback, services, careers
+    from app.routers import feedback, services, careers, semester_lifecycle
     app.include_router(feedback.router, prefix=f"{prefix}/feedback", tags=["feedback"])
     app.include_router(services.router, prefix=f"{prefix}/services", tags=["services"])
     app.include_router(careers.router, prefix=f"{prefix}/careers", tags=["careers"])
+    app.include_router(semester_lifecycle.router, prefix=prefix, tags=["semester-lifecycle"])
     app.include_router(feedback.router, prefix=f"{prefix}/public", tags=["feedback-public"])
 
     from app.routers import operations_center

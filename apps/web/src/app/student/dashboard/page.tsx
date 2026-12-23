@@ -21,6 +21,7 @@ import {
 import Link from 'next/link';
 
 import { HeroBanner } from '@/components/dashboard/HeroBanner';
+import { SemesterProgressionCard } from '@/components/student/SemesterProgressionCard';
 import { PageHeader } from '@/components/shared/page-header';
 import { ProgressBar } from '@/components/shared/progress-bits';
 import { StatCard } from '@/components/shared/stat-card';
@@ -102,6 +103,9 @@ export default function StudentDashboardPage() {
               }}
               dynamicNotice={dynamicNotice}
             />
+
+            {/* Semester Progression & Deadline Lifecycle Card */}
+            <SemesterProgressionCard />
 
           {/* 2. Key Performance Indicators Row (Strict 4 Colors & Staggered Reveal) */}
           <StaggerContainer className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">

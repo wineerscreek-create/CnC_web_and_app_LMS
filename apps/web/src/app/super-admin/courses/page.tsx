@@ -18,6 +18,7 @@ import Link from 'next/link';
 import * as React from 'react';
 import { toast } from 'sonner';
 
+import { SemesterLifecyclePanel } from '@/components/super-admin/SemesterLifecyclePanel';
 import { PageHeader } from '@/components/shared/page-header';
 import { StatCard } from '@/components/shared/stat-card';
 import { Badge } from '@/components/ui/badge';
@@ -59,6 +60,7 @@ export default function SuperAdminCoursesPage() {
     select: (res) => res.data ?? res,
   });
 
+  const [activeSection, setActiveSection] = React.useState<'catalog' | 'schedules'>('catalog');
   const [createModalOpen, setCreateModalOpen] = React.useState(false);
   const [submitting, setSubmitting] = React.useState(false);
   const [search, setSearch] = React.useState('');
@@ -171,6 +173,30 @@ export default function SuperAdminCoursesPage() {
         }
       />
 
+      {/* Section Switcher: Course Catalog vs Semester Schedule Management */}
+      <div className="flex flex-wrap gap-2 border-b border-border pb-3">
+        <Button
+          size="sm"
+          variant={activeSection === 'catalog' ? 'primary' : 'secondary'}
+          onClick={() => setActiveSection('catalog')}
+        >
+          <BookOpen className="mr-1.5 size-3.5" />
+          Course Catalog ({courses.length})
+        </Button>
+        <Button
+          size="sm"
+          variant={activeSection === 'schedules' ? 'primary' : 'secondary'}
+          onClick={() => setActiveSection('schedules')}
+        >
+          <Calendar className="mr-1.5 size-3.5" />
+          Semester Schedule Management
+        </Button>
+      </div>
+
+      {activeSection === 'schedules' ? (
+        <SemesterLifecyclePanel courses={courses.map((c) => ({ id: c.id, title: c.title }))} />
+      ) : (
+        <>
       {/* Catalog Metrics */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <StatCard
@@ -486,6 +512,8 @@ export default function SuperAdminCoursesPage() {
           </form>
         </DialogContent>
       </Dialog>
+        </>
+      )}
     </div>
   </GlobalPageBackground>
   );
