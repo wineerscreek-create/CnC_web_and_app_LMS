@@ -167,7 +167,12 @@ async def test_staff_metrics_and_status_actions(cleanup_test_data, test_super_ad
     user_id = res["data"]["id"]
 
     # Metrics
-    metrics = await super_admin_staff_metrics(ctx)
+    metrics = await super_admin_staff_metrics(
+        college_id=None,
+        affiliation_type=None,
+        search=None,
+        ctx=ctx,
+    )
     assert metrics["success"] is True
     assert metrics["data"]["totalStaff"] >= 1
     assert metrics["data"]["totalTrainers"] >= 1
