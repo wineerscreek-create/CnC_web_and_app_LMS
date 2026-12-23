@@ -136,10 +136,10 @@ async def test_public_course_recommendations_filters_and_no_persistence():
     async with get_pg_connection() as conn:
         await conn.execute(
             """
-            INSERT INTO courses (id, slug, code, title, description, difficulty, duration_hours, category, status, deleted_at) VALUES
-              ($1, $4, $7, 'Public Interview & Communication', 'Prepare for interviews and communication excellence.', 'Beginner', 12, 'Communication', 'PUBLISHED', NULL),
-              ($2, $5, $8, 'Draft Interview Course SECRET_DRAFT', 'Prepare for interviews draft.', 'Beginner', 10, 'Communication', 'DRAFT', NULL),
-              ($3, $6, $9, 'Deleted Interview Course SECRET_DEL', 'Prepare for interviews deleted.', 'Beginner', 10, 'Communication', 'PUBLISHED', NOW())
+            INSERT INTO courses (id, slug, code, title, description, duration_hours, category, published, deleted_at) VALUES
+              ($1, $4, $7, 'Public Interview & Communication', 'Prepare for interviews and communication excellence.', 12, 'Communication', TRUE, NULL),
+              ($2, $5, $8, 'Draft Interview Course SECRET_DRAFT', 'Prepare for interviews draft.', 10, 'Communication', FALSE, NULL),
+              ($3, $6, $9, 'Deleted Interview Course SECRET_DEL', 'Prepare for interviews deleted.', 10, 'Communication', TRUE, NOW())
             """,
             pub_id, unpub_id, del_id,
             f"pub-rec-{sfx}", f"drf-rec-{sfx}", f"del-rec-{sfx}",

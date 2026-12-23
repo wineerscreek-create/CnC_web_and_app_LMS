@@ -800,9 +800,9 @@ async def public_course_recommendations(
     async with get_pg_connection() as conn:
         rows = await conn.fetch(
             """
-            SELECT id, slug, title, description, difficulty, duration_hours, category
+            SELECT id, slug, title, description, duration_hours, category
             FROM courses
-            WHERE status = 'PUBLISHED' AND deleted_at IS NULL
+            WHERE published = TRUE AND deleted_at IS NULL
             ORDER BY title ASC
             """
         )
@@ -825,10 +825,9 @@ async def public_course_recommendations(
             score += min(6, len(matched_kw) * 2)
             reasons.append(f"Aligns with your interest/goal keywords: {', '.join(matched_kw[:3])}")
 
-        diff = str(d.get("difficulty") or "").lower()
-        if skill_text and (skill_text in diff or "all" in diff or not diff):
+        if skill_text and (skill_text in hay or "all" in hay):
             score += 2
-            reasons.append(f"Matches your {payload.skillLevel} skill level")
+            reasons.append(f"Suitable for your {payload.skillLevel} skill level")
 
         if "interview" in goal_text and ("interview" in hay or "speaking" in hay or "communication" in hay):
             score += 3
@@ -846,7 +845,7 @@ async def public_course_recommendations(
                     "slug": d["slug"],
                     "title": d["title"],
                     "description": d.get("description") or "",
-                    "difficulty": d.get("difficulty") or "All Levels",
+                    "difficulty": d.get("category") or "All Levels",
                     "durationHours": int(dur_hours) if dur_hours is not None else None,
                     "source": "platform",
                     "href": f"/courses/{d['slug']}",
