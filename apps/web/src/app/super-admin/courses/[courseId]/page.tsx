@@ -40,6 +40,7 @@ import { useParams } from 'next/navigation';
 import * as React from 'react';
 import { toast } from 'sonner';
 
+import { SemesterLifecyclePanel } from '@/components/super-admin/SemesterLifecyclePanel';
 import { PageHeader } from '@/components/shared/page-header';
 import { StatCard } from '@/components/shared/stat-card';
 import { AsyncSection } from '@/components/shared/state';
@@ -723,6 +724,7 @@ export default function SuperAdminCourseControlCenterPage() {
 
               {/* TAB: SCHEME CONFIGURATION */}
               {activeTab === 'scheme_config' && (
+                <div className="space-y-6">
                 <Card>
                   <CardHeader className="p-5 border-b border-border">
                     <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
@@ -967,6 +969,13 @@ export default function SuperAdminCourseControlCenterPage() {
                     </form>
                   </CardBody>
                 </Card>
+
+                <SemesterLifecyclePanel
+                  courseId={courseId}
+                  totalPeriods={totalPeriods}
+                  periodLabel={periodLabel}
+                />
+              </div>
               )}
 
               {/* TAB 2: COURSE PAYMENT & 3-DAY FREE TRIAL CONFIG */}

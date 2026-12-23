@@ -178,6 +178,7 @@ apps/web/e2e/
 !apps/web/src/components/layout/portal-navigation.test.tsx
 !apps/web/src/components/layout/sidebar.test.tsx
 !apps/web/src/components/privacy/PrivacyPolicyModal.test.tsx
+!apps/web/src/components/super-admin/SemesterLifecyclePanel.test.tsx
 **/*.spec.ts
 **/*.spec.tsx
 apps/web/src/test/
