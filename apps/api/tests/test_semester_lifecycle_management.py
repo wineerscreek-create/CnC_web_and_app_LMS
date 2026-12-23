@@ -88,12 +88,24 @@ async def test_semester_schedule_priority_upgrade_fee_and_audit_flow():
     tok_stu = await _session_token(stu_id, "STUDENT", inst_a, dept_a)
 
     async with await _api_client(tok_sup) as c_sup:
-        # Invalid date range rejected
+        # Invalid date range rejected with repository ValidationError convention (HTTP 400)
         bad = await c_sup.put("/semester-lifecycle/schedules", json={
             "courseId": str(course_id), "semesterNumber": 3, "scopeType": "COURSE",
             "startDate": today.isoformat(), "endDate": (today - timedelta(days=5)).isoformat(),
         })
-        assert bad.status_code == 422
+        assert bad.status_code == 400
+
+        # Invalid semester number rejected with HTTP 400
+        bad_sem = await c_sup.put("/semester-lifecycle/schedules", json={
+            "courseId": str(course_id), "semesterNumber": 9, "scopeType": "COURSE",
+            "status": "DRAFT",
+        })
+        assert bad_sem.status_code == 400
+
+        # Verify rejected requests did not create any schedule row
+        async with get_pg_connection() as conn:
+            cnt = await conn.fetchval("SELECT COUNT(*) FROM semester_schedules WHERE course_id = $1", course_id)
+            assert cnt == 0
 
         # Unactivated Semester 3 stays DRAFT (no invented dates)
         s3 = await c_sup.put("/semester-lifecycle/schedules", json={
